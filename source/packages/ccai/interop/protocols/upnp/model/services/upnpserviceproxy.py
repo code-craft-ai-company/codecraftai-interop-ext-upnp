@@ -40,6 +40,7 @@ from ccai.xmodules.xlogging.monitoredscope import MonitoredScope
 
 from ccai.interop.protocols.upnp.aspects import AspectsUPnP, DEFAULT_UPNP_ASPECTS, DEFAULT_UPNP_CALL_ASPECTS
 from ccai.interop.protocols.upnp.soap import SoapProcessor, SOAP_TIMEOUT
+from ccai.interop.protocols.upnp.origin import is_url_on_host, url_hostname
 from ccai.interop.protocols.upnp.upnperrors import UpnpError
 from ccai.interop.protocols.upnp.model.services.upnpdefaultvar import UpnpDefaultVar
 
@@ -47,6 +48,47 @@ from ccai.interop.protocols.upnp.model.description.serviceevidence import Servic
 
 
 logger = getEnhancedLogger()
+
+# The UPnP data types of state variables that are converted to Python values when they are evented
+UPNP_INTEGER_DATA_TYPES = frozenset(["ui1", "ui2", "ui4", "ui8", "i1", "i2", "i4", "i8", "int"])
+UPNP_FLOAT_DATA_TYPES = frozenset(["r4", "r8", "number", "fixed.14.4", "float"])
+UPNP_BOOLEAN_TRUE_VALUES = frozenset(["1", "true", "yes"])
+UPNP_BOOLEAN_FALSE_VALUES = frozenset(["0", "false", "no"])
+
+
+def convert_upnp_value(data_type: Optional[str], value_text: str) -> Union[str, int, float, bool]:
+    """
+        Converts the text of an evented state variable to the Python value for its declared UPnP data
+        type: integer types (ui1 ... ui8, i1 ... i8, int) to ``int``, floating point types (r4, r8,
+        number, fixed.14.4, float) to ``float`` and boolean ('0', '1', 'false', 'true', 'no', 'yes') to
+        ``bool``.  Other data types keep the text.
+
+        :param data_type: The declared UPnP data type of the state variable, ``None`` when not declared.
+        :param value_text: The text of the evented value.
+
+        :returns: The converted value.
+
+        :raises ValueError: If the text is not a valid value of the declared data type.
+    """
+    rtnval = value_text
+
+    if data_type is not None:
+        norm_type = data_type.strip().lower()
+        if norm_type in UPNP_INTEGER_DATA_TYPES:
+            rtnval = int(value_text.strip())
+        elif norm_type in UPNP_FLOAT_DATA_TYPES:
+            rtnval = float(value_text.strip())
+        elif norm_type == "boolean":
+            norm_text = value_text.strip().lower()
+            if norm_text in UPNP_BOOLEAN_TRUE_VALUES:
+                rtnval = True
+            elif norm_text in UPNP_BOOLEAN_FALSE_VALUES:
+                rtnval = False
+            else:
+                raise ValueError("The value {!r} is not a valid UPnP boolean.".format(value_text))
+
+    return rtnval
+
 
 if TYPE_CHECKING:
     from ccai.interop.protocols.upnp.model.devices.upnpdevicebase import UpnpDeviceBase
@@ -190,6 +232,13 @@ class UpnpServiceProxy(EventedVariableSink):
             :returns: Returns a dictionary which contains the returned response data.
         """
         rtnval = None
+
+        # The controlURL comes from the device description, an absolute controlURL must stay on the device's host.
+        # This is checked once, before the call pattern, it is not a connectivity error that a retry can resolve.
+        control_url = self.controlURL
+        if self._baseURL is not None and control_url is not None and not is_url_on_host(control_url, url_hostname(self._baseURL)):
+            errmsg = f"The controlURL '{control_url}' of service {self.serviceType} is on another host than the device ({self._baseURL})."
+            raise RuntimeError(errmsg)
 
         completion_toctx = TimeoutContext(aspects.completion_timeout, aspects.completion_interval)
         monitor_delay = timedelta(seconds=aspects.monitor_delay)
@@ -681,6 +730,36 @@ class UpnpServiceProxy(EventedVariableSink):
 
         return resp_dict
 
+    def _convert_event_value(self, sender_ip: str, event_name: str, event_value: str) -> Union[str, int, float, bool]:
+        """
+            Converts an evented value to the Python value for the data type that the service declares for
+            the variable.  A value outside of the declared 'allowed_list' is logged, a value that cannot be
+            converted is logged and kept as text.
+
+            :param sender_ip: The IP address of the device that sent the event.
+            :param event_name: The name of the evented variable.
+            :param event_value: The text of the evented value.
+
+            :returns: The converted value.
+        """
+        rtnval = event_value
+
+        var_desc = self.SERVICE_EVENT_VARIABLES.get(event_name, None)
+        if isinstance(var_desc, dict):
+            allowed_list = var_desc.get("allowed_list", None)
+            if allowed_list is not None and event_value not in allowed_list:
+                logger.warning("UpnpServiceProxy: The value {!r} of event {}/{} from host={} is not in the allowed list {!r}.".format(
+                    event_value, self.SERVICE_TYPE, event_name, sender_ip, allowed_list))
+
+            data_type = var_desc.get("data_type", None)
+            try:
+                rtnval = convert_upnp_value(data_type, event_value)
+            except ValueError:
+                logger.warning("UpnpServiceProxy: The value {!r} of event {}/{} from host={} is not a valid '{}' value, the text is kept.".format(
+                    event_value, self.SERVICE_TYPE, event_name, sender_ip, data_type))
+
+        return rtnval
+
     def _update_event_variables(self, sender_ip: str, usn_dev: str, propertyNodeList: XmlElement):
         """
             Helper method called during the processing of a subscription callback in order
@@ -711,6 +790,8 @@ class UpnpServiceProxy(EventedVariableSink):
                         infomsg = "UPNP event update for {}/{}/{} from {}{}    VALUE: {}".format(
                             usn_dev, self.SERVICE_TYPE, event_name, sender_ip, os.linesep, event_value)
                         logger.debug(infomsg)
+
+                event_value = self._convert_event_value(sender_ip, event_name, event_value)
 
                 try:
                     self.update_event_variable(event_name, event_value, sink_locked=True)

@@ -1,15 +1,30 @@
-
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 try:
     from ccai.landscaping.coordinators.upnp.upnpcoordinator import UpnpCoordinator
-    from ccai.interop.protocols.upnp.constants import MSearchKeys
+    from ccai.landscaping.landscapeparameters import LandscapeActivationParams
     from ccai.interop.protocols.upnp.model.description.deviceevidence import DeviceEvidence
     from ccai.interop.protocols.upnp.model.upnpdevicedetail import UpnpDeviceDetail
-    from ccai.interop.protocols.upnp.model.upnpdevicehint import UpnpDeviceHint
 except ImportError:
     UpnpCoordinator = None
+
+MODULE = 'ccai.landscaping.coordinators.upnp.upnpcoordinator'
+
+
+def _detail(usn, ip, location):
+    evidence = DeviceEvidence(
+        usn=usn,
+        status="ssdp:alive",
+        server="server",
+        location=location,
+        ip=ip,
+        other={},
+        presence=MagicMock()
+    )
+    return UpnpDeviceDetail(None, evidence)
+
 
 class TestUpnpCoordinatorLocking(unittest.TestCase):
 
@@ -17,197 +32,125 @@ class TestUpnpCoordinatorLocking(unittest.TestCase):
         if UpnpCoordinator is None:
             self.skipTest("UpnpCoordinator not available")
 
+        # The coordinator reads the excluded interfaces from the application context in activate()
+        app_patch = patch(MODULE + '.ThisApplicationSingleton')
+        app_singleton = app_patch.start()
+        app_singleton.return_value.context.lookup.return_value = None
+        self.addCleanup(app_patch.stop)
+
+        # A plain MagicMock is used for the landscape, it must stay alive (the coordinator keeps a weak reference)
+        self.lscape = MagicMock()
+        self.lscape.layer_configuration.landscape_info = {}
+
+    def _create_coordinator(self, presence=None):
+        with patch(MODULE + '.UpnpDeviceFactory'):
+            coordinator = UpnpCoordinator(self.lscape, presence=MagicMock() if presence is None else presence)
+        return coordinator
+
     def test_refresh_description_called_without_lock(self):
-        # Mock dependencies
-        lscape = MagicMock()
-        lscape._internal_get_upnp_device_config_lookup_table.return_value = {}
+        # Approved rewrite (D41/D42): the extension is attached in establish_connectivity by _attach_extension,
+        # the device description is loaded and refreshed without holding the coordinator lock.
+        coordinator = self._create_coordinator()
 
-        # We need to ensure UpnpCoordinator doesn't do real initialization that requires network
-        with patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpPresence'), \
-             patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpDeviceFactory'):
+        _, device = coordinator.create_landscape_device(self.lscape, {"deviceType": "network/upnp", "name": "dev", "USN": "uuid:device-uuid"})
 
-            coordinator = UpnpCoordinator(lscape)
-            # Manually set workers if needed, or rely on defaults
+        location = "http://192.0.2.100:80/description.xml"
+        detail = _detail("uuid:device-uuid::upnp:rootdevice", "192.0.2.100", location)
 
-            # Populate _cl_children to simulate existing device
-            location = "http://192.168.1.100:80/description.xml"
-            mock_device = MagicMock()
+        lock_free_during = {}
 
-            # Access protected member
-            coordinator._cl_children[location] = mock_device
+        def lock_is_free():
+            # The coordinator lock is an RLock, so it is checked from another thread
+            result = {}
 
-            # Track locking
-            real_lock = coordinator._coord_lock
-            coordinator._coord_lock = MagicMock()
-            coordinator._coord_lock.acquire.side_effect = real_lock.acquire
-            coordinator._coord_lock.release.side_effect = real_lock.release
+            def try_acquire():
+                acquired = coordinator._coord_lock.acquire(blocking=False)
+                if acquired:
+                    coordinator._coord_lock.release()
+                result["free"] = acquired
 
-            # We want to check if lock is held during refresh_description.
-            # Since mock doesn't easily expose "is locked" for RLock, we can verify call order.
+            checker = threading.Thread(target=try_acquire)
+            checker.start()
+            checker.join(5)
+            return result.get("free", False)
 
-            # But checking real lock state is better.
+        mock_extension = MagicMock()
+        mock_extension.refresh_description.side_effect = lambda *args, **kwargs: lock_free_during.__setitem__("refresh", lock_is_free())
 
-            # Let's use the wrapper approach from my reproduction script but using MagicMock wraps?
-            # Or just assume the logic I verified is correct.
+        def load_description(*args, **kwargs):
+            lock_free_during["load"] = lock_is_free()
+            return MagicMock()
 
-            # Just verifying call order:
-            # 1. acquire
-            # 2. release
-            # 3. refresh_description
-            # 4. acquire (not strictly needed in else block anymore? No, it's not re-acquired!)
+        with patch(MODULE + '.device_description_load', side_effect=load_description), \
+             patch(MODULE + '.device_description_find_components') as mock_find, \
+             patch(MODULE + '.get_interface_for_ip', return_value=None), \
+             patch.object(coordinator, '_create_root_device', return_value=mock_extension):
 
-            # Wait, my fix REMOVED re-acquire in else block?
-            # No, I used:
-            # finally: release()
-            # if should_refresh: refresh()
+            mock_find.return_value = (MagicMock(), "http://base", "Mfg", "Model", "1.0", "Desc")
 
-            # So call order:
-            # 1. acquire
-            # 2. release
-            # 3. refresh
+            coordinator._attach_extension(device, detail, {"USN": "uuid:device-uuid"})
 
-            # Setup arguments
-            config_lookup = {}
-            ip_addr = "192.168.1.100"
-            devhint = "uuid:device-uuid"
-            deviceinfo = {
-                MSearchKeys.USN_DEV: "uuid:device-uuid",
-                MSearchKeys.USN_CLS: "upnp:rootdevice",
-                "LOCATION": location
-            }
-
-            with patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.device_description_load') as mock_load, \
-                 patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.device_description_find_components') as mock_find:
-
-                mock_load.return_value = MagicMock()
-                mock_find.return_value = (MagicMock(), "http://base", "Mfg", "Model", "1.0", "Desc")
-
-                coordinator._update_root_device(lscape, config_lookup, ip_addr, location, devhint, deviceinfo)
-
-                # Verify refresh_description was called
-                mock_device.refresh_description.assert_called_once()
-
-                # Verify lock interactions
-                # We expect acquire called at start
-                # release called in finally
-
-                # And refresh called AFTER release.
-
-                # We can check that using a mock manager
-                manager = MagicMock()
-                manager.attach_mock(coordinator._coord_lock, 'lock')
-                manager.attach_mock(mock_device.refresh_description, 'refresh')
-
-                # Expected order: lock.acquire, ..., lock.release, refresh
-
-                # Note: acquire might be called multiple times if nested (but here likely once)
-                # But release MUST be called before refresh.
-
-                call_args_list = manager.mock_calls
-                # find index of last release
-                last_release_idx = -1
-                refresh_idx = -1
-
-                for i, call in enumerate(call_args_list):
-                    if call[0] == 'lock.release':
-                        last_release_idx = i
-                    elif call[0] == 'refresh':
-                        refresh_idx = i
-
-                assert refresh_idx > last_release_idx, "refresh_description was called before lock release!"
+        mock_extension.refresh_description.assert_called_once()
+        self.assertTrue(lock_free_during["load"], "device_description_load was called with the coordinator lock held")
+        self.assertTrue(lock_free_during["refresh"], "refresh_description was called with the coordinator lock held")
+        self.assertIs(device.upnp, mock_extension)
+        self.assertEqual(device.ipaddr, "192.0.2.100")
 
     def test_hint_consumes_first_matching_device(self):
-        # Mock dependencies
-        lscape = MagicMock()
+        # Approved rewrite (D41/D42): matching is on the declared UDN only, _match_hints_to_discovered was removed.
+        # A UDN that only starts with the declared UDN does not match, and the first reply for a UDN is kept.
+        coordinator = self._create_coordinator()
 
-        with patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpPresence'), \
-             patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpDeviceFactory'):
+        detail_prefix = _detail("uuid:one-extra::upnp:rootdevice", "192.0.2.9", "http://192.0.2.9/desc.xml")
+        detail1 = _detail("uuid:ONE::upnp:rootdevice", "192.0.2.10", "http://192.0.2.10/desc.xml")
+        detail2 = _detail("uuid:one", "192.0.2.11", "http://192.0.2.11/desc.xml")
 
-            coordinator = UpnpCoordinator(lscape)
+        discovered = {
+            detail_prefix.evidence.usn: detail_prefix,
+            detail1.evidence.usn: detail1,
+            detail2.evidence.usn: detail2,
+        }
 
-            class AlwaysMatchHint(UpnpDeviceHint):
-                def matches(self, exhibit):  # pylint: disable=unused-argument
-                    return True
+        matches = coordinator._match_discovered_by_udn(discovered)
 
-            hint = AlwaysMatchHint("always")
-
-            evidence1 = DeviceEvidence(
-                usn="uuid:one::upnp:rootdevice",
-                status="ssdp:alive",
-                server="server",
-                location="http://one/desc.xml",
-                ip="192.168.1.10",
-                other={},
-                presence=MagicMock()
-            )
-            evidence2 = DeviceEvidence(
-                usn="uuid:two::upnp:rootdevice",
-                status="ssdp:alive",
-                server="server",
-                location="http://two/desc.xml",
-                ip="192.168.1.11",
-                other={},
-                presence=MagicMock()
-            )
-
-            detail1 = UpnpDeviceDetail(None, evidence1)
-            detail2 = UpnpDeviceDetail(None, evidence2)
-
-            discovered = {
-                evidence1.usn: detail1,
-                evidence2.usn: detail2
-            }
-
-            matches = coordinator._match_hints_to_discovered([hint], discovered)
-
-            self.assertEqual(len(matches), 1)
-            self.assertEqual(matches[0][1], evidence1.usn)
-            self.assertIs(detail1.hint, hint)
-            self.assertIsNone(detail2.hint)
+        self.assertEqual(sorted(matches.keys()), ["one", "one-extra"])
+        self.assertIs(matches["one"], detail1)
+        self.assertIs(matches["one-extra"], detail_prefix)
 
     def test_startup_scan_matching_devices_keyed_by_usn(self):
-        # Mock dependencies
-        lscape = MagicMock()
-        lscape._internal_get_upnp_device_config_lookup_table.return_value = {}
+        # Approved rewrite (D41/D42): startup_scan was replaced by establish_connectivity, which matches the
+        # discovered devices to the declarations by UDN and records found / matched / missing devices.
+        usn = "uuid:device-uuid::upnp:rootdevice"
+        detail = _detail(usn, "192.0.2.20", "http://192.0.2.20/desc.xml")
 
-        with patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpPresence'), \
-             patch('ccai.landscaping.coordinators.upnp.upnpcoordinator.UpnpDeviceFactory'):
+        window = MagicMock()
+        window.devices_found = {usn: detail}
+        window.wait.return_value = True
 
-            coordinator = UpnpCoordinator(lscape)
+        presence = MagicMock()
+        presence.is_running = True
+        presence.discover_devices.return_value = window
 
-            hint = UpnpDeviceHint("device-uuid")
-            usn = "uuid:device-uuid::upnp:rootdevice"
+        coordinator = self._create_coordinator(presence=presence)
+        coordinator.create_landscape_device(self.lscape, {"deviceType": "network/upnp", "name": "dev", "hint": "device-uuid"})
 
-            evidence = DeviceEvidence(
-                usn=usn,
-                status="ssdp:alive",
-                server="server",
-                location="http://device/desc.xml",
-                ip="192.168.1.20",
-                other={},
-                presence=MagicMock()
-            )
+        attached = []
 
-            detail = UpnpDeviceDetail(None, evidence)
+        def fake_attach(device, device_detail, configinfo):
+            attached.append((device.udn, device_detail))
+            with coordinator.begin_locked_coordinator_scope():
+                coordinator._cl_matched_devices.append(device.udn)
 
-            window = MagicMock()
-            window.devices_found = {usn: detail}
-            window.wait.return_value = True
+        with patch.object(coordinator, "_attach_extension", side_effect=fake_attach):
+            results = coordinator.establish_connectivity(LandscapeActivationParams())
 
-            coordinator._presence = MagicMock()
-            coordinator._presence.is_running = True
-            coordinator._presence.discover_devices.return_value = window
+        self.assertEqual(results, [("device-uuid", "192.0.2.20", True, None, None, None)])
+        self.assertEqual(attached, [("device-uuid", detail)])
+        self.assertIn("device-uuid", coordinator.found_devices)
+        self.assertIn("device-uuid", coordinator.matched_devices)
+        self.assertEqual(coordinator.missing_devices, [])
+        presence.register_root_device_notification_handler.assert_called_once()
 
-            with patch.object(coordinator, "_update_root_device"), \
-                 patch.object(coordinator, "_device_cache_update"), \
-                 patch.object(coordinator, "_start_all_threads"):
-                found_devices, matching_devices, missing_devices = coordinator.startup_scan(
-                    query_devices={hint.get_hint(): {}},
-                    required_devices=None,
-                    watchlist=None
-                )
 
-            self.assertIn(usn, found_devices)
-            self.assertIn(usn, matching_devices)
-            self.assertEqual(matching_devices[usn].get("HINT"), hint.get_hint())
-            self.assertEqual(len(missing_devices), 0)
+if __name__ == "__main__":
+    unittest.main()

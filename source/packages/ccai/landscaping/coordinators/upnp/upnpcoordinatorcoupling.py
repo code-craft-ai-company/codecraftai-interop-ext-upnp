@@ -11,26 +11,18 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import List, Tuple, TYPE_CHECKING
-
-from ccai.errors.exceptions import SemanticError, ConfigurationError
-
-from ccai.thisapp.wellknown import ThisApplicationSingleton
-from ccai.thisapp.contextpaths import ContextPaths
-
-from ccai.interop.protocols.upnp.model.upnpdevicehint import UpnpDeviceHint
+from typing import Any, Dict, List, Tuple, TYPE_CHECKING
 
 from ccai.landscaping.coupling.coordinatorcoupling import CoordinatorCoupling
+from ccai.landscaping.integrationclasses import INTEGRATION_CLASS_NETWORK_UPNP
 
-from ccai.landscaping.coordinators.upnp.upnpcoordinator import UpnpCoordinator
+from ccai.landscaping.coordinators.upnp.upnpcoordinator import UpnpCoordinator, normalize_udn
 
 
 # Types imported only for type checking purposes
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
-    from ccai.landscaping.landscapedevice import LandscapeDevice
 
-INTEGRATION_CLASS_NETWORK_UPNP = "network/upnp"
 
 def is_upnp_device_config(device_info):
     """
@@ -52,7 +44,9 @@ def is_upnp_device_config(device_info):
 
 class UpnpCoordinatorIntegration(CoordinatorCoupling):
     """
-        The UpnpCoordinatorIntegration handle the requirement registration for the UPNP coordinator.
+        The UpnpCoordinatorIntegration handle the requirement registration for the UPNP coordinator.  The coordinator
+        discovers devices, so with 'allow_unknown_devices' the landscape creates it even when no UPnP device is declared
+        (discovery mode).
     """
 
     COORDINATOR_TYPE = UpnpCoordinator
@@ -62,52 +56,34 @@ class UpnpCoordinatorIntegration(CoordinatorCoupling):
     integration_leaf: str = "deviceType"
     integration_class: str = INTEGRATION_CLASS_NETWORK_UPNP
 
-    lookup_upnp_device_config = {}
-    lookup_upnp_device = {}
-
+    discovers_unknown_devices: bool = True
 
     def __init__(self, *args, **kwargs):
         """
             The default contructor for an :class:`UpnpCoordinatorIntegration`.
         """
         super(UpnpCoordinatorIntegration, self).__init__(*args, **kwargs)
-        
-        # Initialize device pool tracking dictionaries
-        self.upnp_devices_pool = {}
-        self.upnp_devices_inuse = {}
-        
         return
 
     @classmethod
-    def attach_to_environment(cls, landscape: "Landscape"):
+    def attach_to_framework(cls, **kwargs):
         """
-            This API is called so that the IntegrationCoupling can process configuration information.  The :class:`IntegrationCoupling`
-            will verify that it has a valid environment and configuration to run in.
+            Attaches this coupling to the test framework and registers it as an integration dependency.
 
-            :raises ConfigurationError: If UPnP device configuration is invalid.
+            Registration MUST happen in the framework-attachment phase: the landscape's ``activate_integration``
+            step (which runs between framework attachment and environment attachment) consults the registered
+            couplings to decide which coordinators to create.  The coupling registers even when the landscape
+            declares no UPnP device, the integration layer then creates the coordinator only in discovery mode
+            ('allow_unknown_devices').
+
+            :param kwargs: Keyword arguments forwarded by the sequencer, ``landscape`` is the landscape.
         """
-
+        landscape = kwargs["landscape"]
         cls.landscape = landscape
-        cls.lookup_upnp_device_config = {}
-        cls.lookup_upnp_device = {}
-        layer_config = landscape.layer_configuration
 
-        device_config_list = layer_config.get_device_configs()
-        if len(device_config_list) > 0:
-            for dev_config in device_config_list:
-                if is_upnp_device_config(dev_config):
-                    identifier = dev_config.get("hint", "")
-                    if len(identifier) == 0:
-                        identifier = dev_config.get("USN", "")
-                        if len(identifier) == 0:
-                            raise ConfigurationError("UPnP device configuration must provide either 'hint' or 'USN' identifier")
+        layer_integ = landscape.layer_integration
+        layer_integ.register_integration_dependency(cls)
 
-                    cls.lookup_upnp_device_config[identifier] = dev_config
-
-            if len(cls.lookup_upnp_device_config) > 0:
-                layer_integ = landscape.layer_integration
-                layer_integ.register_integration_dependency(cls)
-    
         return
 
     @classmethod
@@ -159,75 +135,6 @@ class UpnpCoordinatorIntegration(CoordinatorCoupling):
         return
 
     @classmethod
-    def establish_connectivity(cls, allow_missing_devices: bool=False, upnp_recording: bool = False, allow_unknown_devices: bool = False) -> Tuple[List[str], dict]:
-        """
-            This API is called so the `IntegrationCoupling` can establish connectivity with any compute or storage
-            resources.
-
-            :returns: A tuple with a list of error messages for failed connections and dict of connectivity
-            reports for devices devices based on the coordinator.
-        """
-        conn_errors: List[str] = []
-        conn_results: dict = {}
-
-        exclude_interfaces = ["lo"]
-
-        this_app = ThisApplicationSingleton()
-        context = this_app.context
-        runtime_exclude_interfaces = context.lookup(ContextPaths.UPNP_EXCLUDE_INTERFACES)
-        if runtime_exclude_interfaces is not None:
-            exclude_interfaces = runtime_exclude_interfaces
-
-        lscape = cls.landscape
-        layer_integ = lscape.layer_integration
-        
-        # Create a list of device configs
-        device_list: List["LandscapeDevice"] = layer_integ.get_devices()
-
-        if len(device_list) > 0:
-            
-            for dev in device_list:
-                dev_config = dev.device_config
-                if is_upnp_device_config(dev_config):
-                    identifier = dev_config.get("hint", "")
-                    if len(identifier) == 0:
-                        identifier = dev_config.get("USN", "")
-                        if len(identifier) == 0:
-                            raise ConfigurationError("UPnP device configuration must provide either 'hint' or 'USN' identifier")
-
-                    cls.lookup_upnp_device[identifier] = dev
-
-            
-            if len(cls.lookup_upnp_device_config) == 0:
-                raise SemanticError("we should not have been called if the upnp device config had 0 devices.") from None
-
-            required_devices = None
-            if not allow_missing_devices:
-                required_devices = [UpnpDeviceHint(identifier) for identifier in cls.lookup_upnp_device_config.keys()]
-
-            if cls.coordinator is None:
-                raise SemanticError("UPnP coordinator not initialized.") from None
-
-            found_devices, matching_devices, missing_devices = cls.coordinator.startup_scan(
-                query_devices=cls.lookup_upnp_device_config,
-                required_devices=required_devices,
-                watchlist=None,
-                exclude_interfaces=exclude_interfaces,
-                upnp_recording=upnp_recording,
-                allow_unknown_devices=allow_unknown_devices
-            )
-
-            conn_results = {
-                "upnp": {
-                    "found": found_devices,
-                    "matching": matching_devices,
-                    "missing": missing_devices
-                }
-            }
-
-        return (conn_errors, conn_results)
-
-    @classmethod
     def establish_presence(cls) -> Tuple[List[str], dict]:
         """
             This API is called so the `IntegrationCoupling` can establish presence with any compute or storage
@@ -244,29 +151,34 @@ class UpnpCoordinatorIntegration(CoordinatorCoupling):
             
         return (presence_errors, presence_results)
 
-    def checkout_upnp_device(self, usn):
+    @classmethod
+    def validate_item_configuration(cls, item_info: Dict[str, Any]) -> Tuple[List[str], List[str]]:
         """
-            Checkout a device from the device pool by USN.
+            Validate a 'network/upnp' device declaration.  The 'USN' is the UDN of the device ('uuid:...' or the bare
+            UUID), 'hint' is accepted as an alias of the UDN.
+
+            -   deviceType: network/upnp
+                name: livingroom
+                USN: uuid:BO5EBO5E-F00D-F00D-FEED-000C8A000001
+
+            :param item_info: The device declaration.
+
+            :returns: A tuple with the list of errors and the list of warnings.
         """
-        codev = None
+        errors = []
+        warnings = []
 
-        if usn in self.upnp_devices_pool:
-            codev = self.upnp_devices_pool.pop(usn)
-            self.upnp_devices_inuse[usn] = codev
+        usn_value = item_info.get("USN", None)
+        hint_value = item_info.get("hint", None)
 
-        return codev
+        usn_udn = normalize_udn(usn_value) if isinstance(usn_value, str) else ""
+        hint_udn = normalize_udn(hint_value) if isinstance(hint_value, str) else ""
 
-    def checkin_upnp_device(self, codev):
-        """
-            Checkin a device to the device pool.
-        """
-        usn = codev.USN
+        if len(usn_udn) == 0 and len(hint_udn) == 0:
+            errmsg = "Device configuration 'network/upnp' must have a 'USN' field (the UDN of the device) or a 'hint' field (an alias of the UDN)."
+            errors.append(errmsg)
+        elif len(usn_udn) > 0 and len(hint_udn) > 0 and usn_udn != hint_udn:
+            errmsg = "Device configuration 'network/upnp' has a 'USN' and a 'hint' that name different devices."
+            errors.append(errmsg)
 
-        if usn in self.upnp_devices_inuse:
-            # Remove the device from the in-use pool and put the original device back in the available pool
-            self.upnp_devices_inuse.pop(usn)
-            self.upnp_devices_pool[usn] = codev
-
-        return
-
-    
+        return errors, warnings

@@ -17,6 +17,7 @@ from typing import Optional
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import os
+import time
 
 from http import HTTPStatus
 from xml.etree.ElementTree import fromstring as parse_xml_content
@@ -34,6 +35,43 @@ from ccai.interop.protocols.upnp.wellknown import DeviceDetailMapperRegistrySing
 
 
 logger = getEnhancedLogger()
+
+# The largest device description that is read from a device
+UPNP_MAX_DESCRIPTION_SIZE = 1024 * 1024
+
+# The size of the chunks that a device description is read in
+UPNP_DESCRIPTION_READ_CHUNK_SIZE = 65536
+
+
+def read_limited_response_content(resp: requests.Response, max_size: int, deadline: float, query_url: str) -> bytes:
+    """
+        Reads the content of a streamed response, at most 'max_size' bytes and before a deadline.
+
+        :param resp: The streamed response.
+        :param max_size: The largest content size that is read.
+        :param deadline: The monotonic time by which the content must have been read.
+        :param query_url: The url of the request, used in error messages.
+
+        :returns: The content of the response.
+
+        :raises RuntimeError: If the content is larger than 'max_size' or was not read before the deadline.
+    """
+    content_parts = []
+    read_so_far = 0
+
+    for chunk in resp.iter_content(chunk_size=UPNP_DESCRIPTION_READ_CHUNK_SIZE):
+        read_so_far += len(chunk)
+        if read_so_far > max_size:
+            errmsg = f"The response from {query_url} is larger than {max_size} bytes."
+            raise RuntimeError(errmsg)
+        if time.monotonic() > deadline:
+            errmsg = f"The response from {query_url} was not received before the deadline."
+            raise RuntimeError(errmsg)
+        content_parts.append(chunk)
+
+    content = b"".join(content_parts)
+    return content
+
 
 
 class DeviceQueryManager:
@@ -64,20 +102,25 @@ class DeviceQueryManager:
         resp = None
 
         try:
-            resp = requests.get(query_url, timeout=timeout)
+            # The description is read from the location the device reported, redirects are not followed,
+            # and the size and the total time of the read are limited
+            deadline = time.monotonic() + timeout
+            resp = requests.get(query_url, timeout=timeout, allow_redirects=False, stream=True)
             
             # Check for HTTP errors and handle them appropriately
             try:
                 ctxmsg = f"While querying device description from {query_url}"
-                raise_for_http_status(resp.status_code, resp.content, ctxmsg)
+                raise_for_http_status(resp.status_code, b"", ctxmsg)
             except Exception as http_err:
                 logger.warning(f"HTTP error {resp.status_code} when querying device description from {query_url}: {http_err}")
                 return None
 
             try:
                 default_namespaces = {"": UPNP_DEVICE1_NAMESPACE}
+                content = read_limited_response_content(resp, UPNP_MAX_DESCRIPTION_SIZE, deadline, query_url)
+
                 # Pass content as bytes to allow ElementTree to handle encoding from XML declaration
-                root_el = parse_xml_content(resp.content)
+                root_el = parse_xml_content(content)
                 
                 spec_ver, manufacturer = DeviceDetailMapper.read_spec_version_and_manufacturer(root_el, default_namespaces)
                 
@@ -88,9 +131,10 @@ class DeviceQueryManager:
                 mapper = self._mapper_registry.lookup_device_detail_mapper_safe(manufacturer)
                 
                 if mapper is None:
-                    # Log warning about unknown manufacturer but don't fail completely
-                    logger.warning(f"No device detail mapper found for manufacturer '{manufacturer}'. Device description parsing skipped.")
-                    return None
+                    # A manufacturer without a registered mapper is described by the generic mapper,
+                    # which creates a basic device description
+                    logger.debug(f"No device detail mapper found for manufacturer '{manufacturer}', using the generic device detail mapper.")
+                    mapper = DeviceDetailMapper
                 
                 # Create the device description using the appropriate mapper
                 device_desc = mapper.create_root_device_description(root_el, default_namespaces, spec_ver, locationURL=query_url)

@@ -21,6 +21,7 @@ import weakref
 import requests
 
 from ccai.interop.protocols.upnp.constants import UPNP_HEADERS
+from ccai.interop.protocols.upnp.origin import is_url_on_host, url_hostname
 from ccai.interop.protocols.upnp.model.upnpdevicedetail import UpnpDeviceDetail
 
 from ccai.interop.protocols.upnp.upnperrors import UpnpServiceNotAvailableError
@@ -369,6 +370,12 @@ class UpnpDeviceBase:
                 else:
                     # Handle root path case - ensure trailing slash for root path
                     service_url = f"{base_url}/"
+
+            # An absolute SCPDURL must stay on the device's host
+            if not is_url_on_host(service_url, url_hostname(self._urlBase)):
+                logger.warning("Service %s has an SCPDURL '%s' on another host than the device (%s), skipping service description retrieval",
+                               serviceInfo.serviceId, service_url, self._urlBase)
+                continue
 
             # Process both relative and absolute URLs
             try:
