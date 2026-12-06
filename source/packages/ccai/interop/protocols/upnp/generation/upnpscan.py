@@ -5,7 +5,9 @@ import requests
 
 
 from ccai.interop.protocols.upnp.generation.common import (
-    parse_service_type
+    make_safe_path_component,
+    parse_service_type,
+    verify_path_within_directory
 )
 from ccai.interop.protocols.upnp.model.description.basic1devicedesc import Basic1DeviceDesc
 from ccai.interop.protocols.upnp.model.description.serviceevidence import ServiceEvidence
@@ -20,8 +22,14 @@ def pull_device_description(device_scan_directory: str, device_name: str, device
         :param device_desc: The device description reported by the UPnP discovery process.
     """
     
+    # The manufacturer and the device name are reported by the device, they are reduced to safe
+    # names and the resulting paths must stay inside of the scan directory
+    safe_manufacturer = make_safe_path_component(device_desc.manufacturer)
+    safe_device_name = make_safe_path_component(device_name)
+
     # Create directory structure first - fail fast if this cannot be done
-    device_ext_dir = os.path.join(device_scan_directory, device_desc.manufacturer)
+    device_ext_dir = os.path.join(device_scan_directory, safe_manufacturer)
+    verify_path_within_directory(device_scan_directory, device_ext_dir)
     if not os.path.exists(device_ext_dir):
         try:
             os.makedirs(device_ext_dir)
@@ -30,7 +38,8 @@ def pull_device_description(device_scan_directory: str, device_name: str, device
     
     try:
 
-        device_desc_file = os.path.join(device_ext_dir, f"{device_name}.xml")
+        device_desc_file = os.path.join(device_ext_dir, f"{safe_device_name}.xml")
+        verify_path_within_directory(device_scan_directory, device_desc_file)
         
         location_url = device_desc.locationURL
 
@@ -72,8 +81,14 @@ def pull_service_description(service_scan_directory: str, device_desc: Basic1Dev
         print(f"Warning: Failed to parse service type '{service_type}': {parse_err}")
         return
     
+    # The agency and the service name are reported by the device, they are reduced to safe
+    # names and the resulting paths must stay inside of the scan directory
+    service_agency = make_safe_path_component(service_agency)
+    service_name = make_safe_path_component(service_name)
+
     # Create directory structure first - fail fast if this cannot be done
     service_dir = os.path.join(service_scan_directory, service_agency)
+    verify_path_within_directory(service_scan_directory, service_dir)
     if not os.path.exists(service_dir):
         try:
             os.makedirs(service_dir)
@@ -86,6 +101,7 @@ def pull_service_description(service_scan_directory: str, device_desc: Basic1Dev
     try:
 
         service_desc_filename = os.path.join(service_dir, f"{service_name.lower()}.xml")
+        verify_path_within_directory(service_scan_directory, service_desc_filename)
 
         if not os.path.exists(service_desc_filename):
             base_url = device_desc.baseURL

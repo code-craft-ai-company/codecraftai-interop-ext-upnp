@@ -18,6 +18,7 @@ from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import os
 import re
 import threading
+import time
 import traceback
 import weakref
 
@@ -34,6 +35,7 @@ from requests.compat import urljoin
 from ccai.interop.protocols.upnp.constants import MSearchKeys, MSearchRouteKeys, UPNP_DEVICE1_NAMESPACE
 from ccai.interop.protocols.upnp.aliases import StrSvcId, StrSvcType
 from ccai.interop.protocols.upnp.constants import TIMEDELTA_RENEWAL_WINDOW
+from ccai.interop.protocols.upnp.origin import is_url_on_host, url_hostname
 from ccai.interop.protocols.upnp.model.description.deviceevidence import DeviceEvidence
 from ccai.interop.protocols.upnp.model.description.embeddeddevicedesc import EmbeddedDeviceDesc
 from ccai.interop.protocols.upnp.model.devices.upnpdevicebase import UpnpDeviceBase
@@ -60,6 +62,76 @@ REGEX_SUBSCRIPTION_TIMEOUT = re.compile("^Second-([0-9]+|infinite)", flags=re.IG
 
 logger = getEnhancedLogger()
 
+# The subscription id that marks the entry of a service in the subscriptions table while a subscription
+# to the service is in progress.  An entry of '(None, None)' means the service is not subscribed.
+SUBSCRIPTION_IN_PROGRESS = "<subscription-in-progress>"
+
+# The SSDP header keys (and the keys that the coordinator adds to the device information) that are
+# not reported as 'extra' headers of a device
+STANDARD_SSDP_HEADER_KEYS = frozenset([
+    "BOOTID.UPNP.ORG", "CACHE-CONTROL", "CONFIGID.UPNP.ORG", "DATE", "EXT", "HINT", "HOST", "IP",
+    "LOCATION", "NT", "NTS", "OPT", "ROUTES", "SEARCHPORT.UPNP.ORG", "SERVER", "ST", "USN", "USN_CLS",
+    "USN_DEV", "01-NLS"
+])
+
+
+def is_subscription_sid(sid: Optional[str]) -> bool:
+    """
+        Determines if a subscription id from the subscriptions table is the id of a subscription,
+        rather than ``None`` or the in-progress marker.
+
+        :param sid: The subscription id from the subscriptions table.
+
+        :returns: ``True`` if the id is the id of a subscription.
+    """
+    rtnval = sid is not None and sid != SUBSCRIPTION_IN_PROGRESS
+    return rtnval
+
+# The largest event SEQ, the SEQ after it wraps to 1
+UPNP_EVENT_SEQ_MAX = 4294967295
+
+
+def parse_event_seq(headers: dict) -> Optional[int]:
+    """
+        Gets the SEQ of an event notification from its headers.
+
+        :param headers: The headers of the event notification.
+
+        :returns: The SEQ, or None when the notification has no SEQ or the SEQ is not a number.
+    """
+    event_seq = None
+
+    seq_text = None
+    for hkey, hval in headers.items():
+        if isinstance(hkey, str) and hkey.upper() == "SEQ":
+            seq_text = hval
+            break
+
+    if seq_text is not None:
+        seq_text = str(seq_text).strip()
+        if seq_text.isdigit():
+            event_seq = int(seq_text)
+
+    return event_seq
+
+
+def is_newer_event_seq(event_seq: int, last_seq: int) -> bool:
+    """
+        Indicates if an event SEQ is newer than the SEQ of the last event of the subscription.  The SEQ wraps
+        from UPNP_EVENT_SEQ_MAX to 1.
+
+        :param event_seq: The SEQ of the event.
+        :param last_seq: The SEQ of the last event that was accepted.
+
+        :returns: True when the event is newer.
+    """
+    is_newer = event_seq > last_seq
+    if not is_newer and last_seq == UPNP_EVENT_SEQ_MAX and event_seq >= 1:
+        is_newer = True
+
+    return is_newer
+
+
 def device_description_load(location: str) -> Union[ElementTree, None]:
     """
         Gets the description document from the specified URL and loads the contents into an XML ElementTree.
@@ -68,13 +140,18 @@ def device_description_load(location: str) -> Union[ElementTree, None]:
 
         :returns: The XML ElementTree for the XML content from the device description or None.
     """
+    # Imported here, the device query manager imports the device modules
+    from ccai.interop.protocols.upnp.devicequerymanager import read_limited_response_content, UPNP_MAX_DESCRIPTION_SIZE
+
     docTree = None
 
+    timeout = 30
     try:
-        resp: requests.Response = requests.get(location, timeout=30)
+        deadline = time.monotonic() + timeout
+        resp: requests.Response = requests.get(location, timeout=timeout, allow_redirects=False, stream=True)
         try:
             if resp.status_code == 200:
-                xmlcontent = resp.content
+                xmlcontent = read_limited_response_content(resp, UPNP_MAX_DESCRIPTION_SIZE, deadline, location)
                 docTree = ElementTree(xml_fromstring(xmlcontent))
         finally:
             resp.close()  # Ensure response is properly closed
@@ -114,6 +191,11 @@ def device_description_find_components(location: str, docTree: ElementTree, name
 
     url_parts = urlparse(location)
     host = url_parts.netloc
+
+    # The URLs of the device stay on the host that served the description, a URLBase on another host is not used
+    if urlBase is not None and not is_url_on_host(urlBase, url_hostname(location)):
+        logger.warning("Ignoring the URLBase '%s' of the device description from '%s', it is on another host.", urlBase, location)
+        urlBase = None
 
     # If urlBase was not set we need to try to use the schema and host as the urlBase
     if urlBase is None:
@@ -190,6 +272,13 @@ class UpnpRootDevice(UpnpDeviceBase):
         self._subscription_scheduler_stop = threading.Event()
         self._subscription_scheduler_thread: Optional[threading.Thread] = None
 
+        # The services whose subscriptions were dropped because the device became unavailable, they are
+        # subscribed again when the device becomes available and auto-subscribe is on
+        self._services_to_resubscribe: List[UpnpServiceProxy] = []
+
+        # The SEQ of the last event notification accepted for each subscription, sid -> SEQ
+        self._last_event_seq: Dict[str, int] = {}
+
         self._last_alive = datetime.min
         self._last_byebye = datetime.min
         self._available = False
@@ -237,23 +326,30 @@ class UpnpRootDevice(UpnpDeviceBase):
 
         devices = self._embedded_devices
         if devices is not None:
-            devices_list = [dev for dev in devices]
+            devices_list = [dev for dev in devices.values()]
 
         return devices_list
 
     @property
     def ext(self) -> str:
         """
-            Returns the EXT header reported by the device in the MSEARCH response.
+            Returns the EXT header reported by the device in the MSEARCH response, ``None`` when the
+            device did not report one.
         """
-        return self._ext
+        ext = self._device_evidence.other.get(MSearchKeys.EXT, None)
+        return ext
 
     @property
     def extra(self) -> dict:
         """
-            Returns a dictionary that contains the extra thirdparty headers attached to UPNP MSEARCH responses.
+            Returns a dictionary that contains the extra thirdparty headers attached to UPNP MSEARCH responses,
+            the headers that are not standard SSDP headers.
         """
-        return self._extra
+        extra = {}
+        for hkey, hval in self._device_evidence.other.items():
+            if str(hkey).upper() not in STANDARD_SSDP_HEADER_KEYS:
+                extra[hkey] = hval
+        return extra
 
     @property
     def IPAddress(self) -> str:
@@ -386,7 +482,7 @@ class UpnpRootDevice(UpnpDeviceBase):
 
         services = self._services
         if services is not None:
-            services_list = [svc for svc in services]
+            services_list = [svc for svc in services.values()]
 
         return services_list
 
@@ -440,7 +536,8 @@ class UpnpRootDevice(UpnpDeviceBase):
             Creates a subscription to the events for a UPnP service.
 
             :param service: The :class:`UpnpServiceProxy` to subscribe to.
-            :param renew: Indicates if the subscription is being renewed.
+            :param renew: Indicates if the subscription is being renewed.  When the service has no
+                          subscription yet, an initial subscription is made.
             :param timeout: Optional timeout in seconds for the subscription.
 
             :returns: ``(sid, expires)`` of the subscription or ``(None, None)`` if no subscription occurred.
@@ -449,14 +546,23 @@ class UpnpRootDevice(UpnpDeviceBase):
         sub_sid = None
         sub_expires = None
         existing_sub_sid = None
+        existing_sub_expires = None
 
         if len(service.SERVICE_EVENT_VARIABLES) > 0:
             service_type = service.SERVICE_TYPE
+
+            # The entry that is restored when the subscription attempt fails, so a failed renewal keeps
+            # the subscription record and the scheduler retries the renewal
+            restore_entry = None
 
             with self._device_lock:
                 # Check if subscription already exists or is in progress
                 if service_type in self._subscriptions:
                     existing_sub_sid, existing_sub_expires = self._subscriptions[service_type]
+                    if existing_sub_sid == SUBSCRIPTION_IN_PROGRESS:
+                        # Another thread is already attempting subscription
+                        raise RuntimeError(f"Subscription to service {service_type} is already in progress")
+
                     # Check for valid existing subscription
                     if existing_sub_sid is not None and existing_sub_expires is not None:
                         # Check if existing subscription needs renewal
@@ -464,13 +570,11 @@ class UpnpRootDevice(UpnpDeviceBase):
                         if check_time <= existing_sub_expires and not renew:
                             # Return existing valid subscription
                             return existing_sub_sid, existing_sub_expires
-                    # Check if subscription is already in progress (both None)
-                    elif existing_sub_sid is None and existing_sub_expires is None:
-                        # Another thread is already attempting subscription
-                        raise RuntimeError(f"Subscription to service {service_type} is already in progress")
-                
+
+                        restore_entry = (existing_sub_sid, existing_sub_expires)
+
                 # Mark subscription as in progress to prevent race conditions
-                self._subscriptions[service_type] = (None, None)
+                self._subscriptions[service_type] = (SUBSCRIPTION_IN_PROGRESS, None)
 
             try:
                 svckey = service.get_extension_key()
@@ -484,41 +588,49 @@ class UpnpRootDevice(UpnpDeviceBase):
                     raise RuntimeError(f"Service {svckey} has no eventSubURL. Cannot subscribe to events.")
 
                 subscribe_url = urljoin(self.URLBase.rstrip("/") + "/", target_service.eventSubURL)
+                if not is_url_on_host(subscribe_url, url_hostname(self.URLBase)):
+                    raise RuntimeError(f"The eventSubURL '{target_service.eventSubURL}' of service {svckey} is on another host than the device ({self.URLBase}).")
 
                 presence = self.presence
                 if presence is None:
                     raise RuntimeError("Presence reference was lost.")
 
-                # Get host IP from primary route, fallback to device IP address
-                if self._primary_route is not None and MSearchRouteKeys.IP in self._primary_route:
-                    host_ip = self._primary_route[MSearchRouteKeys.IP]
-                else:
-                    host_ip = self.IPAddress
+                device_ip = self._get_device_ip()
 
                 custom_headers = self.get_custom_subscribe_headers()
+
+                # A renewal needs the id of the existing subscription, the first subscription of a service
+                # (such as one triggered from the auto-subscribe renewal path) is an initial subscription.
+                # A subscription that has already expired is not renewed, a new subscription is made.
                 previous_sid = None
+                stale_sid = None
                 if renew and existing_sub_sid is not None:
-                    previous_sid = existing_sub_sid
+                    if existing_sub_expires is not None and existing_sub_expires <= datetime.now():
+                        stale_sid = existing_sub_sid
+                    else:
+                        previous_sid = existing_sub_sid
 
                 sub_sid, sub_expires = presence.service_subscribe(
-                    host_ip,
+                    device_ip,
                     subscribe_url,
                     timeout,
                     self.process_subscription_callback,
                     custom_headers=custom_headers,
                     sid=previous_sid,
-                    renew=renew
+                    renew=previous_sid is not None
                 )
 
                 if sub_sid is None and previous_sid is not None:
                     # The device refused to renew the existing subscription (it may have expired on the device
                     # side). Drop the stale identifier and subscribe afresh so event delivery is not lost.
-                    with self._device_lock:
-                        self._sid_to_service_lookup.pop(previous_sid, None)
-                        self._unregister_subscription_mapping(previous_sid)
+                    stale_sid = previous_sid
                     previous_sid = None
+                    restore_entry = None
+                    with self._device_lock:
+                        self._sid_to_service_lookup.pop(stale_sid, None)
+                        self._unregister_subscription_mapping(stale_sid)
                     sub_sid, sub_expires = presence.service_subscribe(
-                        host_ip,
+                        device_ip,
                         subscribe_url,
                         timeout,
                         self.process_subscription_callback,
@@ -527,10 +639,12 @@ class UpnpRootDevice(UpnpDeviceBase):
 
                 with self._device_lock:
                     if sub_sid is not None:
-                        if previous_sid is not None and previous_sid != sub_sid:
-                            if previous_sid in self._sid_to_service_lookup:
-                                del self._sid_to_service_lookup[previous_sid]
-                            self._unregister_subscription_mapping(previous_sid)
+                        replaced_sid = previous_sid if previous_sid is not None else stale_sid
+                        if replaced_sid is not None and replaced_sid != sub_sid:
+                            if replaced_sid in self._sid_to_service_lookup:
+                                del self._sid_to_service_lookup[replaced_sid]
+                            self._event_seq_table().pop(replaced_sid, None)
+                            self._unregister_subscription_mapping(replaced_sid)
                         self._sid_to_service_lookup[sub_sid] = target_service
                         self._subscriptions[service_type] = (sub_sid, sub_expires)
                         # Register the subscription with the coordinator for proper callback routing
@@ -539,11 +653,18 @@ class UpnpRootDevice(UpnpDeviceBase):
                         # Remove the placeholder entry if subscription failed
                         if service_type in self._subscriptions:
                             del self._subscriptions[service_type]
-                            
+
+                if sub_sid is not None:
+                    # The service keeps the details of its subscription, so it can be unsubscribed
+                    target_service._update_subscription_details(sub_sid, sub_expires) # pylint: disable=protected-access
+
             except Exception:
-                # Clean up placeholder entry on any exception
+                # Restore the previous subscription record when a renewal failed, so the scheduler retries
+                # it, otherwise clean up the placeholder entry
                 with self._device_lock:
-                    if service_type in self._subscriptions:
+                    if restore_entry is not None:
+                        self._subscriptions[service_type] = restore_entry
+                    elif service_type in self._subscriptions:
                         del self._subscriptions[service_type]
                 raise
 
@@ -554,13 +675,22 @@ class UpnpRootDevice(UpnpDeviceBase):
             Unsubscribes from the events for a UPnP service.
 
             :param service: The :class:`UpnpServiceProxy` to unsubscribe from.
-            :param subscription_id: Optional explicit subscription ID to unsubscribe.
+            :param subscription_id: Optional explicit subscription ID to unsubscribe.  Defaults to the
+                                    subscription of the service.
         """
 
         if len(service.SERVICE_EVENT_VARIABLES) > 0:
             # Get subscription ID before clearing the service subscription
             if subscription_id is None:
                 subscription_id = service.subscription_id
+
+            if subscription_id is None:
+                with self._device_lock:
+                    svc_type = service.SERVICE_TYPE
+                    if svc_type in self._subscriptions:
+                        table_sid, _ = self._subscriptions[svc_type]
+                        if is_subscription_sid(table_sid):
+                            subscription_id = table_sid
 
             presence = self.presence
             if presence is None:
@@ -575,26 +705,25 @@ class UpnpRootDevice(UpnpDeviceBase):
                         self._subscriptions[svc_type] = (None, None)
                 return
 
-            # Get host IP from primary route, fallback to device IP address
-            if self._primary_route is not None and MSearchRouteKeys.IP in self._primary_route:
-                host_ip = self._primary_route[MSearchRouteKeys.IP]
-            else:
-                host_ip = self.IPAddress
-            
+            device_ip = self._get_device_ip()
+
             if self.URLBase is None:
                 raise RuntimeError("URLBase is not set for device. Cannot construct subscription URL.")
             if service.eventSubURL is None:
                 raise RuntimeError(f"Service {service.SERVICE_TYPE} has no eventSubURL. Cannot unsubscribe from events.")
                 
             subscribe_url = urljoin(self.URLBase.rstrip("/") + "/", service.eventSubURL)
+            if not is_url_on_host(subscribe_url, url_hostname(self.URLBase)):
+                raise RuntimeError(f"The eventSubURL '{service.eventSubURL}' of service {service.SERVICE_TYPE} is on another host than the device ({self.URLBase}).")
 
             custom_headers = self.get_custom_subscribe_headers()
-            presence.service_unsubscribe(host_ip, subscribe_url, subscription_id, custom_headers=custom_headers)
+            presence.service_unsubscribe(device_ip, subscribe_url, subscription_id, custom_headers=custom_headers)
             service.invalidate_subscription()
 
             with self._device_lock:
                 if subscription_id in self._sid_to_service_lookup:
                     del self._sid_to_service_lookup[subscription_id]
+                self._event_seq_table().pop(subscription_id, None)
                 self._unregister_subscription_mapping(subscription_id)
 
                 svc_type = service.SERVICE_TYPE
@@ -614,6 +743,20 @@ class UpnpRootDevice(UpnpDeviceBase):
         """
         self._presence_ref = weakref.ref(presence)
         return
+
+    def _get_device_ip(self) -> Optional[str]:
+        """
+            Returns the IP address of the device that is used to communicate with it, the IP address of
+            the primary route, or the IP address that the device was found at.
+        """
+        device_ip = None
+
+        if self._primary_route is not None and MSearchRouteKeys.IP in self._primary_route:
+            device_ip = self._primary_route[MSearchRouteKeys.IP]
+        else:
+            device_ip = self.IPAddress
+
+        return device_ip
 
     def get_custom_subscribe_headers(self) -> Optional[Dict[str, str]]:
         """
@@ -644,12 +787,36 @@ class UpnpRootDevice(UpnpDeviceBase):
         Mark the device as alive and update the last seen timestamp.
         """
 
+        resubscribe_services = []
+        restart_eventing = False
+
         self._device_lock.acquire()
         try:
             self._last_alive = datetime.now()
+
+            # A device that comes back after it became unavailable gets its eventing back when
+            # auto-subscribe is on: the subscriptions that were dropped are made again and the
+            # renewal scheduler is restarted
+            if not self._available and self._auto_subscribe:
+                restart_eventing = True
+                resubscribe_services = list(self._services_to_resubscribe)
+                self._services_to_resubscribe = []
+
             self._available = True
         finally:
             self._device_lock.release()
+
+        if restart_eventing:
+            for svc in resubscribe_services:
+                try:
+                    self.events_subscribe(svc)
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # The renewal scheduler and the auto-subscribe of the evented variables retry the
+                    # subscription, the device stays available
+                    logger.warning("Re-subscribing to service {} after the device became available failed:{}{}".format(
+                        svc.SERVICE_TYPE, os.linesep, traceback.format_exc()))
+
+            self._start_subscription_scheduler()
 
         return
     
@@ -756,6 +923,9 @@ class UpnpRootDevice(UpnpDeviceBase):
                     svc_obj = self._sid_to_service_lookup.get(sub_sid)
 
                     if svc_obj is not None:
+                        if svc_obj not in self._services_to_resubscribe:
+                            self._services_to_resubscribe.append(svc_obj)
+
                         # Call notify_byebye on each service object so we can mark all the
                         # references to variables as expired.
                         svc_obj.invalidate_subscription()
@@ -766,13 +936,14 @@ class UpnpRootDevice(UpnpDeviceBase):
                     )
                     logger.debug(dbgmsg)
                     self._unregister_subscription_mapping(sub_sid)
-                    if sub_sid is not None:
+                    if is_subscription_sid(sub_sid):
                         subscription_ids.append(sub_sid)
                         if sub_sid in self._sid_to_service_lookup:
                             del self._sid_to_service_lookup[sub_sid]
                     del self._subscriptions[svc_type]
 
                 self._sid_to_service_lookup.clear()
+                self._event_seq_table().clear()
 
         finally:
             self._device_lock.release()
@@ -799,18 +970,41 @@ class UpnpRootDevice(UpnpDeviceBase):
         """
         # pylint: disable=unused-argument
 
+        # Event notifications are only accepted from the device that the subscription was made with
+        device_ip = self._get_device_ip()
+        if device_ip is not None and sender_ip != device_ip:
+            logger.warning("Ignoring an event notification for sid={} from {}, the device is at {}.".format(
+                sid, sender_ip, device_ip))
+            return
+
         coord = self.coordinator
         if coord is not None:
             coord.capture_subscription_callback(sender_ip, headers, body)
 
         service = None
+        event_seq = parse_event_seq(headers)
+        stale_seq = None
 
         self._device_lock.acquire()
         try:
             if sid in self._sid_to_service_lookup:
                 service = self._sid_to_service_lookup[sid]
+
+                # The SEQ of the events of a subscription increases, an event with a SEQ that is not newer than the
+                # last accepted event is a replay or arrived out of order and is dropped
+                if event_seq is not None:
+                    last_seq = self._event_seq_table().get(sid, None)
+                    if last_seq is not None and not is_newer_event_seq(event_seq, last_seq):
+                        stale_seq = last_seq
+                        service = None
+                    else:
+                        self._event_seq_table()[sid] = event_seq
         finally:
             self._device_lock.release()
+
+        if stale_seq is not None:
+            logger.warning("Ignoring an event notification for sid={} from {} with SEQ={}, the last event had SEQ={}.".format(
+                sid, sender_ip, event_seq, stale_seq))
 
         if service is not None:
             docTree = ElementTree(xml_fromstring(body))
@@ -824,6 +1018,20 @@ class UpnpRootDevice(UpnpDeviceBase):
 
         return
     
+    def _event_seq_table(self) -> Dict[str, int]:
+        """
+            Gets the table of the SEQ of the last event accepted for each subscription.  The caller holds the
+            device lock.  The table is created when it is missing, for devices built without the constructor.
+
+            :returns: The table, sid -> SEQ.
+        """
+        seq_table = self.__dict__.get("_last_event_seq", None)
+        if seq_table is None:
+            seq_table = {}
+            self._last_event_seq = seq_table
+
+        return seq_table
+
     def _register_subscription_mapping(self, sid: str):
         """
             Registers the subscription with the coordinator so callbacks can be routed.
@@ -1027,7 +1235,9 @@ class UpnpRootDevice(UpnpDeviceBase):
                 )
                 svc_obj.renew_subscription()
             except Exception:  # pylint: disable=broad-exception-caught
-                logger.debug("Failed to renew subscription sid=%s svc=%s", sid, svc_type)
+                # The subscription record is kept, the scheduler retries the renewal on its next pass
+                logger.warning("Failed to renew subscription sid=%s svc=%s, the renewal is retried:%s%s",
+                               sid, svc_type, os.linesep, traceback.format_exc())
 
         return
 
@@ -1107,7 +1317,7 @@ class UpnpRootDevice(UpnpDeviceBase):
             if svc_obj is None:
                 continue
 
-            if sid is not None:
+            if is_subscription_sid(sid):
                 try:
                     self.events_unsubscribe(svc_obj, subscription_id=sid)
                 except Exception:  # pylint: disable=broad-exception-caught
@@ -1115,7 +1325,7 @@ class UpnpRootDevice(UpnpDeviceBase):
             else:
                 svc_obj.invalidate_subscription()
 
-        subscription_ids = [sid for _, sid in subscription_entries if sid is not None]
+        subscription_ids = [sid for _, sid in subscription_entries if is_subscription_sid(sid)]
         self._cleanup_presence_callbacks(subscription_ids)
 
         self._device_lock.acquire()

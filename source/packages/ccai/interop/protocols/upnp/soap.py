@@ -179,6 +179,9 @@ def warn_envelope_attrib_ignored_for_parsing(method_name: str):
     return
 
 
+XML_DECLARATION_START = re.compile(r"<\?xml", flags=re.I)
+
+
 def remove_extraneous_xml_declarations(xml_str):
     """
         Special method for correcting XML content that has an extra XML declaration.
@@ -194,8 +197,22 @@ def remove_extraneous_xml_declarations(xml_str):
     if match:
         xml_declaration = match.group(0).strip()
 
-    # Remove all XML declarations from the content
-    xml_str = re.sub(r'<\?xml.*?\?>', '', xml_str, flags=re.I | re.DOTALL)
+    # Remove all XML declarations from the content.  The content is scanned once from left to right,
+    # a declaration without a terminator ends the scan, so the time is linear in the content length.
+    kept_parts = []
+    scan_pos = 0
+    while True:
+        decl_match = XML_DECLARATION_START.search(xml_str, scan_pos)
+        if decl_match is None:
+            break
+        decl_start = decl_match.start()
+        decl_end = xml_str.find("?>", decl_start + 5)
+        if decl_end < 0:
+            break
+        kept_parts.append(xml_str[scan_pos:decl_start])
+        scan_pos = decl_end + 2
+    kept_parts.append(xml_str[scan_pos:])
+    xml_str = "".join(kept_parts)
 
     return xml_declaration + xml_str
 
@@ -400,7 +417,10 @@ class SoapProcessor:
             docNode = xml_fromstring(content)
         except ValueError:
             # This can occur when requests returns a str (unicode) but there's also an XML
-            # declaration, which lxml doesn't like.
+            # declaration, which lxml doesn't like.  Content that is already bytes was rejected
+            # for another reason (such as an entity declaration), that error is raised.
+            if not isinstance(content, str):
+                raise
             docNode = xml_fromstring(content.encode('utf8'))
 
         resp_body = None
@@ -476,7 +496,10 @@ class SoapProcessor:
             docNode = xml_fromstring(content)
         except ValueError:
             # This can occur when requests returns a str (unicode) but there's also an XML
-            # declaration, which lxml doesn't like.
+            # declaration, which lxml doesn't like.  Content that is already bytes was rejected
+            # for another reason (such as an entity declaration), that error is raised.
+            if not isinstance(content, str):
+                raise
             docNode = xml_fromstring(content.encode('utf8'))
 
         resp_body = None

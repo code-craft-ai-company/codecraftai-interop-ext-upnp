@@ -46,10 +46,15 @@ class UpnpEmbeddedDevice(UpnpDeviceBase):
         if not hasattr(embedded_device_desc, 'UDN') or embedded_device_desc.UDN is None:
             raise ValueError("embedded_device_desc must have a valid UDN attribute")
         
+        # The UDN of a device description already carries the 'uuid:' prefix
+        embedded_udn = embedded_device_desc.UDN
+        if not embedded_udn.startswith("uuid:"):
+            embedded_udn = f"uuid:{embedded_udn}"
+
         # Create a minimal device evidence for embedded devices
         # Embedded devices don't have their own network presence, so we create placeholder evidence
         temp_evidence = DeviceEvidence(
-            usn=f"uuid:{embedded_device_desc.UDN}::upnp:rootdevice",
+            usn=f"{embedded_udn}::upnp:rootdevice",
             status="embedded",  # Special status for embedded devices
             server="Embedded/1.0",
             location="embedded://localhost/embedded",  # Placeholder location

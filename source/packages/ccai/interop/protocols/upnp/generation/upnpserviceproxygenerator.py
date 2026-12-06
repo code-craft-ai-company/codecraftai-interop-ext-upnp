@@ -17,7 +17,9 @@ __credits__ = []
 from typing import Optional, Tuple, Union
 
 import io
+import keyword
 import os
+import pprint
 import sys
 
 from xml.etree.ElementTree import Element
@@ -50,20 +52,21 @@ TEMPLATE_CLASS_PREFIX = """
 
 from ccai.interop.protocols.upnp.aspects import AspectsUPnP, DEFAULT_UPNP_ASPECTS
 
-from ccai.xmodules.extension.dynamic import DynamicExtension
 %(base_class_import)s
 
-class %(class_name)s(%(base_class_name)s, DynamicExtension):
+class %(class_name)s(%(base_class_name)s):
     \"""
-        This is a code generated proxy class to the '%(service_name)s' service.
+        This is a code generated proxy class to the %(service_name_doc)s service.
     \"""
 
-    SERVICE_MANUFACTURER = '%(service_manufacturer)s'
-    SERVICE_TYPE = '%(service_type)s'
+    EXTENSION_KEY = %(extension_key)s
 
-    SERVICE_DEFAULT_VARIABLES = {%(svc_default_vars)s}
+    SERVICE_MANUFACTURER = %(service_manufacturer)s
+    SERVICE_TYPE = %(service_type)s
 
-    SERVICE_EVENT_VARIABLES = {%(svc_event_vars)s}
+    SERVICE_DEFAULT_VARIABLES = %(svc_default_vars)s
+
+    SERVICE_EVENT_VARIABLES = %(svc_event_vars)s
 """
 
 
@@ -74,7 +77,7 @@ TEMPLATE_ACTION_NO_RETURN = """
         \"""
         arguments = %(args_dict)s
 
-        self.call_action("%(action_name)s", arguments=arguments, aspects=aspects)
+        self.call_action(%(action_name_literal)s, arguments=arguments, aspects=aspects)
 
         return
 """
@@ -89,7 +92,7 @@ TEMPLATE_ACTION_WITH_RETURN = """
         \"""
         arguments = %(args_dict)s
 
-        out_params = self.call_action("%(action_name)s", arguments=arguments, aspects=aspects)
+        out_params = self.call_action(%(action_name_literal)s, arguments=arguments, aspects=aspects)
 
         rtn_args = out_params
         if extract_returns:
@@ -125,41 +128,111 @@ def node_strip_text(txt: Union[str, None]) -> Union[str, None]:
     return txt
 
 
+def verify_generated_identifier(name: str, what: str) -> str:
+    """
+        Verifies that a name taken from a service description can be used as a Python identifier in
+        generated code.  The names come from the device, so a name that is not a plain identifier
+        is rejected instead of being written into the generated source.
+
+        :param name: The name to verify.
+        :param what: A description of what the name is used for, used in the error message.
+
+        :returns: The verified name.
+
+        :raises ValueError: If the name is not a valid Python identifier or is a Python keyword.
+    """
+    if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+        errmsg = "The {} {!r} from the service description is not a valid Python identifier.".format(what, name)
+        raise ValueError(errmsg)
+
+    return name
+
+
+def format_generated_literal(value, indent: str) -> str:
+    """
+        Formats a value as a Python literal for generated code.  Strings that come from a service
+        description are always written with :func:`repr` so they cannot change the structure of the
+        generated code.
+
+        :param value: The value to format, a structure of dict, list, str and None values.
+        :param indent: The indentation of the lines after the first line.
+
+        :returns: The Python literal for the value.
+    """
+    literal = pprint.pformat(value, indent=4, width=120, sort_dicts=True)
+    literal_lines = literal.splitlines()
+    literal = ("\n" + indent).join(literal_lines)
+    return literal
+
+
+def default_service_id_for_service_type(service_type: str, service_name: str) -> str:
+    """
+        Creates the serviceId that a device normally publishes for a service type, following the
+        convention of the UPnP Device Architecture 'urn:upnp-org:serviceId:<serviceName>'.
+
+        :param service_type: The service type, such as 'urn:schemas-upnp-org:service:AVTransport:1'.
+        :param service_name: The service name that is used when the service type is not a service URN.
+
+        :returns: The serviceId for the service type.
+    """
+    id_name = service_name
+
+    service_type_parts = service_type.split(":")
+    if len(service_type_parts) == 5 and len(service_type_parts[3]) > 0:
+        id_name = service_type_parts[3]
+
+    service_id = "urn:upnp-org:serviceId:{}".format(id_name)
+    return service_id
+
+
 def generate_upnp_service_proxy(serviceManufacturer: str, serviceType: str, serviceName: str, className: str,
                                 variablesTable: dict,typesTable: dict, eventsTable: dict, actionsTable: dict,
                                 base_class_name: str=PROXY_BASE_CLASS_NAME,
-                                base_class_import: str=PROXY_BASE_CLASS_IMPORT) -> str:
+                                base_class_import: str=PROXY_BASE_CLASS_IMPORT,
+                                serviceId: Optional[str] = None) -> str:
     """
-        Generates a service proxy using the parameters provided.
+        Generates a service proxy using the parameters provided.  The names and values that come from
+        the service description are written as Python literals with :func:`repr`, and the names that
+        become Python identifiers (the class name, action names and argument names) must be valid
+        identifiers.
 
-        :param servicesDir: The directory to output the service proxy to.
         :param serviceManufacturer: The name of the manufacturer for the device that a service proxy is being generated for.
+        :param serviceType: The service type of the service.
         :param serviceName: The name of the service the service proxy is being generated for.
+        :param className: The name of the generated class.
         :param variablesTable: A table containing the information about the variables associated with a service.
         :param typesTable: A table containing the types associated with the variables used by the service.
         :param eventsTable: A table containing information about the events published by the services.
         :param actionsTable: A table containing information about the actions that can be called on the service.
+        :param base_class_name: The name of the base class of the generated class.
+        :param base_class_import: The import statement for the base class.
+        :param serviceId: The serviceId that the devices publish for the service.  The 'EXTENSION_KEY' that
+                          :class:`UpnpDeviceFactory` registers the class under is '<serviceType>/<serviceId>'.
+                          Defaults to 'urn:upnp-org:serviceId:<serviceName>' (UPnP Device Architecture).
 
+        :returns: The source code of the generated module.
+
+        :raises ValueError: If a name that becomes a Python identifier is not a valid identifier.
     """
     # pylint: disable=unused-argument
 
-    service_variables_content = ""
+    verify_generated_identifier(className, "class name")
+    verify_generated_identifier(base_class_name, "base class name")
 
-    class_fill_dict = {
-        "base_class_name": base_class_name,
-        "base_class_import": base_class_import,
-        "class_name": className,
-        "service_name": serviceName,
-        "service_manufacturer": serviceManufacturer,
-        "service_type": serviceType,
-        "service_variables": service_variables_content
-    }
+    if serviceId is None:
+        serviceId = default_service_id_for_service_type(serviceType, serviceName)
+
+    extension_key = "{}/{}".format(serviceType, serviceId)
+
+    # The service name is written into the docstring, quotes and backslashes are escaped so it
+    # cannot end the docstring
+    service_name_doc = repr(str(serviceName)).replace("\\", "\\\\").replace('"', '\\"')
 
     variable_names_sorted = [ k for k in variablesTable.keys() ]
     variable_names_sorted.sort()
 
-    event_variable_lines = []
-    default_variable_lines = []
+    event_variables = {}
+    default_variables = {}
 
     for var_name in variable_names_sorted:
         variable_info = variablesTable[var_name]
@@ -170,38 +243,34 @@ def generate_upnp_service_proxy(serviceManufacturer: str, serviceType: str, serv
 
         var_allowed_list = None
         if "allowedValueList" in variable_info:
-            var_allowed_list = variable_info["allowedValueList"]
+            var_allowed_list = list(variable_info["allowedValueList"])
 
         var_default_value = None
         if "defaultValue" in variable_info:
             var_default_value = variable_info["defaultValue"]
 
-        default_entry = ", \"default\": None"
-        if var_default_value is not None:
-            default_entry = ", \"default\": \"%s\"" % var_default_value
-
-        allowed_list_entry = ", \"allowed_list\": None"
-        if var_allowed_list is not None:
-            allowed_list_entry = ", \"allowed_list\": \"%s\"" % var_allowed_list
+        var_entry = {
+            "data_type": var_type,
+            "default": var_default_value,
+            "allowed_list": var_allowed_list
+        }
 
         if var_send_events == 'yes':
-            table_var_line = "\"%s\": { \"data_type\": \"%s\"%s%s},\n" % (var_name, var_type, default_entry, allowed_list_entry)
-            event_variable_lines.append(table_var_line)
+            event_variables[var_name] = var_entry
         else:
-            table_var_line = "\"%s\": { \"data_type\": \"%s\"%s%s},\n" % (var_name, var_type, default_entry, allowed_list_entry)
-            default_variable_lines.append(table_var_line)
+            default_variables[var_name] = var_entry
 
-    if len(event_variable_lines) > 0:
-        service_variables_content = "\n        " + "        ".join(event_variable_lines) + "    "
-        class_fill_dict["svc_event_vars"] = service_variables_content
-    else:
-        class_fill_dict["svc_event_vars"] = ""
-
-    if len(default_variable_lines) > 0:
-        service_variables_content = "\n        " + "        ".join(default_variable_lines) + "    "
-        class_fill_dict["svc_default_vars"] = service_variables_content
-    else:
-        class_fill_dict["svc_default_vars"] = ""
+    class_fill_dict = {
+        "base_class_name": base_class_name,
+        "base_class_import": base_class_import,
+        "class_name": className,
+        "service_name_doc": service_name_doc,
+        "extension_key": repr(extension_key),
+        "service_manufacturer": repr(serviceManufacturer),
+        "service_type": repr(serviceType),
+        "svc_default_vars": format_generated_literal(default_variables, "    "),
+        "svc_event_vars": format_generated_literal(event_variables, "    ")
+    }
 
     spf = io.StringIO()
     spf.write('"""\n')
@@ -217,28 +286,38 @@ def generate_upnp_service_proxy(serviceManufacturer: str, serviceType: str, serv
 
         action_info = actionsTable[action_name]
 
+        verify_generated_identifier(action_name, "action name")
+
         in_params_list = ""
         out_params_list = ""
 
         args_dict = "{ }"
         args_in_keys = action_info["args_in_keys"]
+        for arg_key in args_in_keys:
+            verify_generated_identifier(arg_key, "argument name of action '{}'".format(action_name))
+            if arg_key in ("self", "extract_returns", "aspects"):
+                errmsg = "The argument name {!r} of action {!r} conflicts with a parameter of the generated method.".format(
+                    arg_key, action_name)
+                raise ValueError(errmsg)
+
         if len(args_in_keys) > 0:
             in_params_list = ", ".join(args_in_keys)
             args_dict = "{\n"
             for arg_key in args_in_keys:
-                args_dict += '            "%s": %s,\n' % (arg_key, arg_key)
+                args_dict += '            %r: %s,\n' % (arg_key, arg_key)
             args_dict += "        }"
 
         in_params_comma = ""
         if len(in_params_list) > 0:
             in_params_comma = ", "
 
-        args_out_keys = [ '"%s"' % ok for ok in action_info["args_out_keys"] ]
+        args_out_keys = [ repr(ok) for ok in action_info["args_out_keys"] ]
         if len(args_out_keys) > 0:
             out_params_list = ", ".join(args_out_keys)
 
         action_fill = {
             "action_name": action_name,
+            "action_name_literal": repr(action_name),
             "in_params_list": in_params_list,
             "in_params_comma": in_params_comma,
             "out_params_list": out_params_list,
@@ -348,11 +427,12 @@ def process_service_state_table(svcStateTableNode: Element, namespaces: Optional
         var_name = node_strip_text(var_name_node.text)
         variable_info["name"] = var_name
 
-        send_events = "no"
+        # The UPnP Device Architecture defaults 'sendEvents' to 'yes'
+        send_events = "yes"
         if "sendEvents" in stateVariableNode.attrib:
             send_events = node_lower_strip_text(stateVariableNode.attrib["sendEvents"])
         else:
-            sendEventsNode = stateVariableNode.find("sendEventsAttribute")
+            sendEventsNode = stateVariableNode.find("sendEventsAttribute", namespaces=namespaces)
             if sendEventsNode is not None:
                 send_events = node_lower_strip_text(sendEventsNode.text)
 

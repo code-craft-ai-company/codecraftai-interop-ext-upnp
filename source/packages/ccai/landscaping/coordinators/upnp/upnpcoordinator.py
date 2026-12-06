@@ -11,7 +11,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, List, Optional, TYPE_CHECKING, Tuple, Union
+from typing import Any, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
 
 import os
 import threading
@@ -19,32 +19,41 @@ import traceback
 import uuid
 import weakref
 
-import yaml
+from urllib.parse import urlparse
 
-from requests.exceptions import ConnectionError
+from ccai.errors.exceptions import ConfigurationError
 
-from ccai.errors.exceptions import ConfigurationError, SemanticError
-from ccai.landscaping.friendlyidentifier import FriendlyIdentifier
+from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
 from ccai.thisapp.wellknown import ThisApplicationSingleton
 from ccai.thisapp.contextpaths import ContextPaths
 
+from ccai.networking.arp import get_arp_table
 from ccai.networking.interfaces import get_interface_for_ip
 from ccai.networking.trafficcapturecontext import TrafficCaptureContext
 
 import ccai.interop.protocols.upnp as upnp_module
 
-from ccai.landscaping.coordinatorbase import CoordinatorBase
+from ccai.landscaping.constants import DeviceExtensionType
+from ccai.landscaping.coordinatorbase import CoordinatorBase, DeviceNotFoundResult
+from ccai.landscaping.friendlyidentifier import FriendlyIdentifier
+from ccai.landscaping.integrationclasses import INTEGRATION_CLASS_NETWORK_UPNP
 from ccai.landscaping.landscapedevice import LandscapeDevice
+from ccai.landscaping.landscapeparameters import LandscapeActivationParams
 from ccai.landscaping.extensions.protocol.upnpprotocolextension import UpnpProtocolExtension
 from ccai.landscaping.extensions.protocol.protocolextension import ProtocolExtension
+
+from ccai.landscaping.coordinators.upnp.upnpdevice import UpnpDevice, UPNP_EXTENSION_KEY
 
 from ccai.interop.protocols.upnp.model.devices.upnprootdevice import UpnpRootDevice
 from ccai.interop.protocols.upnp.model.devices.upnprootdevice import device_description_load
 from ccai.interop.protocols.upnp.model.devices.upnprootdevice import device_description_find_components
 
+from ccai.interop.protocols.upnp.devicequerymanager import DeviceQueryManager
 from ccai.interop.protocols.upnp.model.devices.upnpdevicefactory import UpnpDeviceFactory
-from ccai.interop.protocols.upnp.upnppresence import UpnpPresence
+from ccai.interop.protocols.upnp.model.description.deviceevidence import DeviceEvidence
+from ccai.interop.protocols.upnp.model.upnpdevicedetail import UpnpDeviceDetail
+from ccai.interop.protocols.upnp.upnppresence import UpnpPresence, ROOT_DEVICE_NOTIFICATION_ANY
 from ccai.interop.protocols.upnp.constants import MSearchKeys, MSearchRouteKeys
 from ccai.interop.protocols.upnp.model.upnpdevicehint import UpnpDeviceHint
 from ccai.interop.protocols.upnp.constants import UPNP_DEVICE1_NAMESPACE
@@ -53,11 +62,53 @@ from ccai.interop.protocols.upnp.constants import UPNP_DEVICE1_NAMESPACE
 # Types imported only for type checking purposes
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
-    from ccai.interop.protocols.upnp.model.upnpdevicedetail import UpnpDeviceDetail
 
 EMPTY_LIST = []
 
 UPNP_DIR = os.path.dirname(upnp_module.__file__)
+
+# The default length in seconds of the SSDP discovery window that runs while connectivity is established
+DEFAULT_DISCOVERY_WINDOW_LENGTH = 20
+
+# The interfaces that are excluded from discovery unless the context configures
+# ContextPaths.UPNP_EXCLUDE_INTERFACES
+DEFAULT_EXCLUDE_INTERFACES = ["lo"]
+
+
+def normalize_udn(identifier: str) -> str:
+    """
+        Normalizes a UPnP device identifier to the key that devices are identified by: the UDN without
+        the 'uuid:' prefix and without a '::<class>' suffix, in lower case.  'uuid:ABC-1::upnp:rootdevice',
+        'uuid:abc-1' and 'ABC-1' all normalize to 'abc-1'.
+
+        :param identifier: A USN, a UDN or a bare UUID.
+
+        :returns: The normalized UDN, an empty string when the identifier has no device part.
+    """
+    udn = identifier.strip()
+
+    if udn[:5].lower() == "uuid:":
+        udn = udn[5:]
+
+    sep_index = udn.find("::")
+    if sep_index > -1:
+        udn = udn[:sep_index]
+
+    udn = udn.strip().lower()
+
+    return udn
+
+
+def normalize_mac_address(mac: str) -> str:
+    """
+        Normalizes a MAC address for comparison: lower case with ':' separators.
+
+        :param mac: The MAC address, with ':' or '-' separators.
+
+        :returns: The normalized MAC address.
+    """
+    norm_mac = mac.strip().lower().replace("-", ":")
+    return norm_mac
 
 
 class UpnpCoordinator(CoordinatorBase):
@@ -65,39 +116,40 @@ class UpnpCoordinator(CoordinatorBase):
         The UpnpCoordinator utilizes the expected device declarations of type 'network/upnp' to establish and maintain connectivity
         and interoperability with UPNP based network devices.  The UpnpCoordinator will scan all interfaces except for the excluded
         interfaces.  It relies on :class:`UpnpPresence` for SSDP discovery, notifications, and subscription callbacks.
+
+        The landscape drives the coordinator:
+
+        * :meth:`create_landscape_device` creates an :class:`UpnpDevice` for each declaration, identified by the
+          declared UDN ('USN', or 'hint' as an alias of the UDN).
+        * :meth:`activate` does the local setup.
+        * :meth:`establish_connectivity` starts the presence, discovers the devices with SSDP and attaches the UPnP
+          extension ('network/upnp') to the declared devices that were found.  A declared device that was not
+          found is reported as a :class:`DeviceNotFoundResult`.  With 'allow_unknown_devices' the devices that
+          are not declared are added to the landscape (discovery mode), also when they announce themselves later
+          while the presence runs.
     """
     # pylint: disable=attribute-defined-outside-init
 
-    def __init__(self, lscape: "Landscape", control_point=None, workers: int = 5):
+    logger = getEnhancedLogger()
+
+    def __init__(self, lscape: "Landscape", *args, control_point=None, workers: int = 5, presence: Optional[UpnpPresence] = None,
+                 discovery_window: float = DEFAULT_DISCOVERY_WINDOW_LENGTH, **kwargs):
         """
-            Initializes the :class:`UpnpCoordinator` instance.
+            Initializes the :class:`UpnpCoordinator` instance.  The presence is created but not started,
+            nothing goes on the network until connectivity is established.
 
             :param lscape: Landscape this coordinator is associated with.
-            :param control_point: Optional UPNP control point object.
+            :param control_point: Optional UPNP control point object (kept for compatibility, not used).
             :param workers: Number of worker threads to create.
-        """
-        super(UpnpCoordinator, self).__init__(lscape, control_point=control_point, workers=workers)
-
-        this_app = ThisApplicationSingleton()
-        context = this_app.context
-        self._upnp_cache_dir = context.lookup(ContextPaths.RUNTIME_HOME_DIRECTORY, default=os.path.expanduser("~/mjr"))
-        self._local_udn = uuid.getnode()
-
-        return
-
-    def _initialize(self, *_args, presence=None, workers: int = 5, **_kwargs):
-        """
-            Called by the CoordinatorBase constructor to perform the one time initialization of the coordinator Singleton
-            of a given type.
-
             :param presence: An optional UpnpPresence instance for device discovery. If None, a new instance will be created.
-            :param workers: The number of worker threads to spin up for handling work packets.
+            :param discovery_window: The length in seconds of the SSDP discovery window.
         """
-        # pylint: disable=arguments-differ
+        # pylint: disable=unused-argument
+        super(UpnpCoordinator, self).__init__(lscape, *args, **kwargs)
 
         # ============================ Fixed Variables ============================
         # These variables are fixed at the start of the UpnpCoordinator and because
-        # they are fixed, we don't protect them with the all.
+        # they are fixed, we don't protect them with the lock.
 
         if presence is None:
             self._presence = UpnpPresence()
@@ -105,34 +157,49 @@ class UpnpCoordinator(CoordinatorBase):
             self._presence = presence
 
         self._worker_count = workers
+        self._discovery_window = discovery_window
 
         self._factory = UpnpDeviceFactory()
+        # The device query manager is created when it is first used, it needs the application persona
+        self._query_manager: Optional[DeviceQueryManager] = None
 
-        self._running = False
-        self._allow_unknown_devices = False
-        self._upnp_recording = True
+        self._local_udn = uuid.getnode()
 
+        self._match_table = {
+            "modelName": ('upnp', UpnpRootDevice._matches_model_name), # pylint: disable=protected-access
+            "modelNumber": ('upnp', UpnpRootDevice._matches_model_number) # pylint: disable=protected-access
+        }
 
         # ======================= Coordinator Lock Variables =======================
         # These variables are protected and read/write synchronized by the coordinator
         # lock.  They are all prefixed with _cl_ so it is easy to identify in code
         # if the lock is being held properly when the variables are being accessed.
+        # The base class creates the lock, '_cl_children' (normalized UDN -> UpnpDevice)
+        # and the expected, found, matched and missing device lists (normalized UDNs).
 
-        # Initialize the coordinator lock
-        self._coord_lock = threading.RLock()
+        self._running = False
+        self._activated = False
+        self._allow_unknown_devices = False
+        self._allow_missing_devices = False
+        self._upnp_recording = False
+        self._excluded_interfaces = list(DEFAULT_EXCLUDE_INTERFACES)
 
-        # Initialize the children lookup table
-        self._cl_children = {}
+        # The declarations of the devices, normalized UDN -> device configuration
+        self._cl_declarations: Dict[str, dict] = {}
 
-        # A lookup table from USN -> devinfo for devices that were declared as
-        # watched devices, the watched devices are devices that will be monitored
-        # under special constraints and the coordinator will ensure they are found
-        # during startup and will expend thread resources to ensure they are updated
+        # The UDNs of the UPnP devices that are declared with 'skip: true', they are not added in
+        # discovery mode
+        self._cl_skipped_udns = set()
+
+        # The UPnP extensions of the devices that were found, normalized UDN -> extension
+        self._cl_extensions: Dict[str, UpnpRootDevice] = {}
+
+        # The UDNs of the devices that are being attached by a worker after an alive notification
+        self._cl_pending_attach = set()
+
+        # A lookup table from hint -> device for devices that are watched, the watched devices
+        # are devices that are auto-subscribed when presence is established
         self._cl_watched_devices = {}
-
-
-        # A reverse lookup table that can lookup the device hint from its USN
-        self._cl_usn_to_hint = {}
 
         # Callback capture management dictionaries
         self._cl_callback_traffic_capture_from = {}
@@ -140,92 +207,10 @@ class UpnpCoordinator(CoordinatorBase):
         # A cache for dynamic protocol extension classes to prevent memory leaks
         self._cl_dynamic_extension_classes = {}
 
-        self._match_table = {
-            "modelName": ('upnp', UpnpRootDevice._matches_model_name), # pylint: disable=protected-access
-            "modelNumber": ('upnp', UpnpRootDevice._matches_model_number) # pylint: disable=protected-access
-        }
-
-        self._excluded_interfaces = ["lo"]
-
         # Track registered presence handlers to avoid duplicate registration
         self._cl_registered_root_device_notifications = set()
 
-        # Initialize scan result storage
-        self._found_devices = {}
-        self._available_devices = {}
-        self._unavailable_devices = []
-
         return
-
-    def establish_connectivity(self, activation_params):
-        """
-            Called by the :class:`LandscapeOperationalLayer` in order for the coordinator to be able to
-            verify connectivity with devices.
-
-            :param activation_params: Activation parameters used during initialization.
-        """
-        lscape = self.landscape
-
-        allow_missing_devices = getattr(activation_params, "allow_missing_devices", False)
-        allow_unknown_devices = getattr(activation_params, "allow_unknown_devices", False)
-
-        query_devices = {}
-        device_configs = lscape.get_device_configs()
-        for dev_config in device_configs:
-            dev_type = dev_config.get("deviceType")
-            if dev_type != "network/upnp":
-                continue
-
-            identifier = dev_config.get("hint", "")
-            if len(identifier) == 0:
-                identifier = dev_config.get("USN", "")
-            if len(identifier) == 0:
-                continue
-
-            query_devices[identifier] = dev_config
-
-        required_devices = None
-        if not allow_missing_devices and len(query_devices) > 0:
-            required_devices = [identifier for identifier in query_devices.keys()]
-
-        exclude_interfaces = ["lo"]
-
-        this_app = ThisApplicationSingleton()
-        context = this_app.context
-        runtime_exclude_interfaces = context.lookup(ContextPaths.UPNP_EXCLUDE_INTERFACES)
-        if runtime_exclude_interfaces is not None:
-            exclude_interfaces = runtime_exclude_interfaces
-
-        found_devices, matching_devices, missing_devices = self.startup_scan(
-            query_devices=query_devices,
-            required_devices=required_devices,
-            watchlist=None,
-            exclude_interfaces=exclude_interfaces,
-            allow_unknown_devices=allow_unknown_devices
-        )
-
-        results = []
-
-        hint_to_device = {}
-        for devinfo in matching_devices.values():
-            hint_key = devinfo.get("HINT")
-            if hint_key:
-                hint_to_device[hint_key] = devinfo
-
-        for identifier in query_devices.keys():
-            if identifier in hint_to_device:
-                devinfo = hint_to_device[identifier]
-                ipaddr = devinfo.get(MSearchKeys.IP)
-                results.append((identifier, ipaddr, True, None, None, None))
-            else:
-                results.append((identifier, None, False, None, None, None))
-
-        for missing in missing_devices:
-            missing_key = missing if isinstance(missing, str) else str(missing)
-            if missing_key not in query_devices:
-                results.append((missing_key, None, False, None, None, None))
-
-        return results
 
     @property
     def local_udn(self) -> str:
@@ -255,6 +240,150 @@ class UpnpCoordinator(CoordinatorBase):
             self._coord_lock.release()
 
         return wlist
+
+    def activate(self, activation_params: LandscapeActivationParams):
+        """
+            Called by the :class:`LandscapeOperationalLayer` to activate the coordinator.  Only local setup
+            is done here: the activation parameters and the interfaces to exclude are recorded.  The devices
+            are discovered when connectivity is established.
+
+            :param activation_params: The activation parameters of the landscape.
+        """
+        self._apply_activation_params(activation_params)
+
+        exclude_interfaces = list(DEFAULT_EXCLUDE_INTERFACES)
+
+        this_app = ThisApplicationSingleton()
+        context = this_app.context
+        runtime_exclude_interfaces = context.lookup(ContextPaths.UPNP_EXCLUDE_INTERFACES)
+        if runtime_exclude_interfaces is not None:
+            exclude_interfaces = list(runtime_exclude_interfaces)
+
+        skipped_udns = self._collect_skipped_udns()
+
+        with self.begin_locked_coordinator_scope() as locked:
+            self._excluded_interfaces = exclude_interfaces
+            self._cl_skipped_udns = skipped_udns
+            self._activated = True
+
+        return
+
+    def create_landscape_device(self, landscape: "Landscape", device_info: Dict[str, Any]) -> Tuple[FriendlyIdentifier, UpnpDevice]:
+        """
+            Called by the landscape integration layer to create the landscape device of a UPnP device declaration.
+            This is bookkeeping only, nothing goes on the network.
+
+            :param landscape: The landscape the device belongs to.
+            :param device_info: The device declaration, 'USN' (or 'hint' as an alias) is the UDN of the device.
+
+            :returns: The friendly identifier and the device.
+
+            :raises ConfigurationError: When the declaration has no UDN, when 'USN' and 'hint' name different devices,
+                                        or when another declaration has the same UDN.
+        """
+        udn = self._udn_from_declaration(device_info)
+
+        dev_type = device_info.get("deviceType", INTEGRATION_CLASS_NETWORK_UPNP)
+
+        fid = FriendlyIdentifier("uuid:{}".format(udn), udn)
+
+        with self.begin_locked_coordinator_scope() as locked:
+            if udn in self._cl_children:
+                errmsg_lines = [
+                    "Two UPnP device declarations have the same UDN '{}'.".format(udn),
+                    "DEVICE:"
+                ]
+                for key, val in device_info.items():
+                    errmsg_lines.append("    {}: {}".format(key, val))
+                errmsg = os.linesep.join(errmsg_lines)
+                raise ConfigurationError(errmsg)
+
+        device = UpnpDevice(landscape, self, fid, dev_type, device_info, udn)
+
+        with self.begin_locked_coordinator_scope() as locked:
+            self._cl_children[udn] = device
+            self._cl_declarations[udn] = device_info
+            self._cl_expected_devices.append(udn)
+
+        return fid, device
+
+    def establish_connectivity(self, activation_params: LandscapeActivationParams):
+        """
+            Called by the :class:`LandscapeOperationalLayer` to establish connectivity with the devices.  The presence
+            is started, the devices are discovered with SSDP and the UPnP extension is attached to the declared devices
+            that were found.  In discovery mode ('allow_unknown_devices') the devices that are not declared are added to
+            the landscape.
+
+            :param activation_params: Activation parameters used during initialization.
+
+            :returns: One result per declared device: ``(udn, ipaddr, True, None, None, None)`` for a device that was found,
+                      ``(udn, ipaddr, None, None, None, exc)`` for a device that was found but failed, and a
+                      :class:`DeviceNotFoundResult` for a declared device that was not found.
+        """
+        self._apply_activation_params(activation_params)
+
+        if not self._activated:
+            self.activate(activation_params)
+
+        results = []
+
+        discovered = self._discover_devices()
+
+        with self.begin_locked_coordinator_scope() as locked:
+            declarations = dict(self._cl_declarations)
+            skipped_udns = set(self._cl_skipped_udns)
+            for udn in discovered.keys():
+                if udn not in self._cl_found_devices:
+                    self._cl_found_devices.append(udn)
+
+        missing = []
+
+        for udn, device_info in declarations.items():
+            device = self.lookup_device_by_key(udn)
+
+            if udn in discovered:
+                device_detail = discovered[udn]
+                ipaddr = device_detail.evidence.ip
+                try:
+                    self._attach_extension(device, device_detail, device_info)
+                    results.append((udn, ipaddr, True, None, None, None))
+                except Exception as xcpt: # pylint: disable=broad-except
+                    # The device was found but does not work, the operational layer reports it as a failure
+                    self.logger.error("The UPnP device '{}' at {} was found, but its UPnP extension could not be attached:{}{}".format(
+                        udn, ipaddr, os.linesep, traceback.format_exc()))
+                    results.append((udn, ipaddr, None, None, None, xcpt))
+            else:
+                missing.append(udn)
+                detail = "The device was not found by SSDP discovery (window {}s, excluded interfaces {}).".format(
+                    self._discovery_window, self._excluded_interfaces)
+                results.append(DeviceNotFoundResult(udn, None, detail))
+
+        with self.begin_locked_coordinator_scope() as locked:
+            for udn in missing:
+                if udn not in self._cl_missing_devices:
+                    self._cl_missing_devices.append(udn)
+
+        if len(missing) > 0:
+            errmsg_lines = [
+                "The declared UPnP devices were not found:",
+                "MISSING DEVICES:"
+            ]
+            for udn in missing:
+                errmsg_lines.append("    {} ({})".format(udn, self._describe_declaration(declarations[udn])))
+            errmsg = os.linesep.join(errmsg_lines)
+            self.logger.error(errmsg)
+
+        if self._allow_unknown_devices:
+            for udn, device_detail in discovered.items():
+                if udn in declarations or udn in skipped_udns:
+                    continue
+                self._add_discovered_device(udn, device_detail)
+
+        self._log_scan_results(discovered, missing)
+
+        self._start_presence_notifications()
+
+        return results
 
     def create_callback_traffic_capture_context(self, fromip: str):
         """
@@ -349,80 +478,11 @@ class UpnpCoordinator(CoordinatorBase):
 
         return callback_url
 
-    def _build_device_info_from_detail(self, device_detail: "UpnpDeviceDetail") -> dict:
-        """
-            Build a device info dictionary from a device detail object.
-
-            :param device_detail: The UPnP device detail object.
-
-            :returns: A dictionary in the format expected by the coordinator.
-        """
-        evidence = device_detail.evidence
-        ip_addr = evidence.ip
-        usn = evidence.usn
-        usn_dev = evidence.usn_dev
-        usn_cls = evidence.usn_cls
-        if usn_dev is None or usn_cls is None:
-            parsed_dev, parsed_cls = self._split_usn(usn)
-            if usn_dev is None:
-                usn_dev = parsed_dev
-            if usn_cls is None:
-                usn_cls = parsed_cls
-        ifname = get_interface_for_ip(ip_addr) if ip_addr else None
-
-        routes = {}
-        if ifname is not None and ip_addr is not None:
-            routes[ifname] = {
-                MSearchRouteKeys.IFNAME: ifname,
-                MSearchRouteKeys.IP: ip_addr
-            }
-
-        device_info = {
-            MSearchKeys.IP: ip_addr,
-            MSearchKeys.LOCATION: evidence.location,
-            MSearchKeys.USN: usn,
-            MSearchKeys.USN_DEV: usn_dev,
-            MSearchKeys.USN_CLS: usn_cls,
-            "HINT": device_detail.hint.get_hint() if device_detail.hint is not None else None,
-            MSearchKeys.ROUTES: routes
-        }
-
-        return device_info
-
-    def _match_hints_to_discovered(self, hints: List[UpnpDeviceHint], discovered_devices: Dict[str, "UpnpDeviceDetail"]):
-        """
-            Match hints to discovered devices using first-match semantics.
-
-            :param hints: List of hints to match.
-            :param discovered_devices: Mapping of USN to device detail.
-
-            :returns: List of tuples (hint, usn, device_info).
-        """
-        matches = []
-        used_usns = set()
-
-        for hint in hints:
-            for usn, device_detail in discovered_devices.items():
-                if usn in used_usns:
-                    continue
-                if usn is None:
-                    self.logger.debug("Discovered device entry missing USN; skipping.")
-                    continue
-                if len(usn) == 0:
-                    self.logger.debug("Discovered device entry has empty USN; skipping.")
-                    continue
-                if hint.matches(device_detail):
-                    used_usns.add(usn)
-                    device_detail.set_hint(hint)
-                    device_info = self._build_device_info_from_detail(device_detail)
-                    matches.append((hint, usn, device_info))
-                    break
-
-        return matches
-
     def lookup_device_by_mac(self, mac: str) -> Union[LandscapeDevice, None]:
         """
-            Lookup a UPNP device by its MAC address.
+            Lookup a UPNP device by its MAC address.  The MAC address is resolved to the IP addresses that the
+            ARP table of this host has for it, and the device that was discovered at one of those addresses
+            is returned.
 
             :param mac: The mac address of the device to search for.
 
@@ -431,302 +491,71 @@ class UpnpCoordinator(CoordinatorBase):
 
         found = None
 
-        self._coord_lock.acquire()
-        try:
-            for nxtdev in self._cl_children.values():
-                if mac == nxtdev.MACAddress:
-                    found = nxtdev.basedevice
+        norm_mac = normalize_mac_address(mac)
+
+        mac_ips = set()
+        for arp_entry in get_arp_table():
+            entry_mac = arp_entry.get("MACAddress", None)
+            entry_ip = arp_entry.get("IPAddress", None)
+            if entry_mac is not None and entry_ip is not None and normalize_mac_address(entry_mac) == norm_mac:
+                mac_ips.add(entry_ip)
+
+        if len(mac_ips) > 0:
+            children = self.children
+            for nxtdev in children:
+                if isinstance(nxtdev, UpnpDevice) and nxtdev.discovered_ipaddr in mac_ips:
+                    found = nxtdev
                     break
-        finally:
-            self._coord_lock.release()
 
         return found
 
-    def lookup_device_by_upnp_hint(self, hint: str) -> Union[UpnpRootDevice, None]:
+    def lookup_device_by_upnp_hint(self, hint: Union[str, UpnpDeviceHint]) -> Union[UpnpRootDevice, None]:
         """
-            Lookup a UPNP device by its hint id.
+            Lookup a UPNP device by its hint, the hint is the UDN of the device.
 
             :param hint: The hint of the device to search for.
 
-            :returns: The device found with the associated hint address or None
+            :returns: The UPnP extension of the device with the UDN or None
         """
+        hint_str = hint.get_hint() if isinstance(hint, UpnpDeviceHint) else hint
 
-        found = None
-        hint_obj = hint if isinstance(hint, UpnpDeviceHint) else UpnpDeviceHint(hint)
-
-        self._coord_lock.acquire()
-        try:
-            for nxtdev in self._cl_children.values():
-                dev_detail = nxtdev.device_detail
-                if hint_obj.matches(dev_detail):
-                    found = nxtdev
-                    break
-            
-            if found is None:
-                errmsg_lines = [
-                    "lookup_device_by_upnp_hint did not find a device for hint={}.".format(hint),
-                    "DEVICE USN(s):"
-                ]
-                for nxtdev in self._cl_children.values():
-                    errmsg_lines.append(nxtdev.USN)
-                errmsg = os.linesep.join(errmsg_lines)
-                self.logger.debug(errmsg)
-
-        finally:
-            self._coord_lock.release()
+        found = self._lookup_extension_by_udn(normalize_udn(hint_str), "lookup_device_by_upnp_hint", hint_str)
 
         return found
-    
+
     def lookup_device_by_upnp_usn(self, usn: str) -> Union[UpnpRootDevice, None]:
         """
             Lookup a UPNP device by its USN id.
 
-            :param usn: The USN of the device to search for.
+            :param usn: The USN (or UDN) of the device to search for.
 
-            :returns: The device found with the associated USN address or None
+            :returns: The UPnP extension of the device with the USN or None
         """
 
-        found = None
-
-        self._coord_lock.acquire()
-        try:
-            for nxtdev in self._cl_children.values():
-                if nxtdev.USN.find(usn) > -1:
-                    found = nxtdev
-                    break
-            
-            if found is None:
-                errmsg_lines = [
-                    "lookup_device_by_upnp_usn did not find a device for usn={}.".format(usn),
-                    "DEVICE USN(s):"
-                ]
-                for nxtdev in self._cl_children.values():
-                    errmsg_lines.append(nxtdev.USN)
-                errmsg = os.linesep.join(errmsg_lines)
-                self.logger.debug(errmsg)
-
-        finally:
-            self._coord_lock.release()
+        found = self._lookup_extension_by_udn(normalize_udn(usn), "lookup_device_by_upnp_usn", usn)
 
         return found
 
-    def lookup_device_list_by_usn(self, usnlist: List[str]) -> List[LandscapeDevice]:
+    def lookup_device_list_by_usn(self, usnlist: List[str]) -> List[UpnpRootDevice]:
         """
             Lookup a list of UPNP devices by their USN id.
 
             :param usnlist: A list of USN identifiers for devices to search for.
 
-            :returns: A list of devices found with USN(s) in the usn search list.
+            :returns: A list of the UPnP extensions of the devices found with USN(s) in the usn search list.
         """
         found = []
 
         self._coord_lock.acquire()
         try:
             for usn in usnlist:
-                for nxtdev in self._cl_children.values():
-                    if usn == nxtdev.USN:
-                        found.append(nxtdev)
+                udn = normalize_udn(usn)
+                if udn in self._cl_extensions:
+                    found.append(self._cl_extensions[udn])
         finally:
             self._coord_lock.release()
 
         return found
-
-    def startup_scan(self, query_devices: Dict[str, dict], required_devices: Optional[List[str]] = None,
-                           watchlist: Optional[List[str]] = None, exclude_interfaces: Optional[List] = None,
-                            response_timeout: float = 20, pre_msearch_timeout=20, retry: int = 2, 
-                            upnp_recording: bool = False, allow_unknown_devices: bool = False):
-        """
-            Starts up and initializes the UPNP coordinator by utilizing UpnpPresence for device discovery.
-
-            :param query_devices: A dictionary of upnp device hints to search for.
-            :param required_devices: A list of required device hints that we will setup watching and updates for.
-            :param watchlist: A list of device hints to watch for presence updates.
-            :param exclude_interfaces: Network interfaces that will be excluded from the search for devices.
-            :param response_timeout: A timeout to wait for device discovery responses.
-            :param pre_msearch_timeout: Timeout for pre-search activities.
-            :param retry: The number of retry attempts to make before giving up on finding devices.
-            :param upnp_recording: Forces the updating or recording of device descriptions from devices found on the network.
-            :param allow_unknown_devices: Whether to allow devices not in the configuration.
-        """
-        # pylint: disable=dangerous-default-value
-
-        if exclude_interfaces is None:
-            exclude_interfaces = []
-
-        self._allow_unknown_devices = allow_unknown_devices
-        self._upnp_recording = upnp_recording
-        self._excluded_interfaces = exclude_interfaces
-
-        lscape = self.landscape
-
-        if self._running:
-            raise RuntimeError("UpnpCoordinator.startup_scan called twice, The UpnpCoordinator is already running.") from None
-
-        if query_devices is None:
-            query_devices = {}
-
-        found_devices = {}
-        matching_devices = {}
-        missing_devices = []
-
-        # Start the UpnpPresence for device discovery
-        if not self._presence.is_running:
-            # Filter out excluded interfaces from presence monitoring
-            presence_interfaces = [ifname for ifname in self._presence.presence_interfaces 
-                                 if ifname not in exclude_interfaces]
-            self._presence.start(presence_interfaces=presence_interfaces)
-
-        # Convert query_devices to UpnpDeviceHint objects for discovery
-        device_hints = []
-        for device_hint in query_devices.keys():
-            device_hints.append(UpnpDeviceHint(device_hint))
-
-        required_hints = []
-        if required_devices is not None:
-            for devhint in required_devices:
-                if isinstance(devhint, UpnpDeviceHint):
-                    required_hints.append(devhint)
-                else:
-                    required_hints.append(UpnpDeviceHint(str(devhint)))
-
-        if device_hints:
-            query_hint_keys = [hint.get_hint() for hint in device_hints]
-            seen_query_hints = set()
-            duplicate_query_hints = set()
-            for hint in query_hint_keys:
-                if hint in seen_query_hints:
-                    duplicate_query_hints.add(hint)
-                else:
-                    seen_query_hints.add(hint)
-            if len(duplicate_query_hints) > 0:
-                errmsg_lines = [
-                    "Duplicate hints found in query devices.",
-                    "DUPLICATE QUERY HINTS:"
-                ]
-                for hint in sorted(duplicate_query_hints):
-                    errmsg_lines.append(f"    {hint}")
-                errmsg = os.linesep.join(errmsg_lines)
-                raise SemanticError(errmsg) from None
-
-        if required_hints:
-            required_hint_keys = [hint.get_hint() for hint in required_hints]
-            seen_required_hints = set()
-            duplicate_required_hints = set()
-            for hint in required_hint_keys:
-                if hint in seen_required_hints:
-                    duplicate_required_hints.add(hint)
-                else:
-                    seen_required_hints.add(hint)
-            if len(duplicate_required_hints) > 0:
-                errmsg_lines = [
-                    "Duplicate hints found in required devices.",
-                    "DUPLICATE REQUIRED HINTS:"
-                ]
-                for hint in sorted(duplicate_required_hints):
-                    errmsg_lines.append(f"    {hint}")
-                errmsg = os.linesep.join(errmsg_lines)
-                raise SemanticError(errmsg) from None
-
-        if required_hints:
-            query_hint_keys = {hint.get_hint() for hint in device_hints}
-            required_hint_keys = {hint.get_hint() for hint in required_hints}
-            missing_from_query = required_hint_keys - query_hint_keys
-            if len(missing_from_query) > 0:
-                errmsg_lines = [
-                    "Required devices must be included in query_devices.",
-                    "MISSING FROM QUERY:"
-                ]
-                for hint in sorted(missing_from_query):
-                    errmsg_lines.append(f"    {hint}")
-                errmsg = os.linesep.join(errmsg_lines)
-                raise ConfigurationError(errmsg) from None
-
-        # Perform device discovery using UpnpPresence
-        discovery_window = self._presence.discover_devices(
-            limit_to=device_hints,
-            window_length=response_timeout
-        )
-
-        # Wait for discovery to complete
-        discovery_window.wait()
-
-        discovered_devices = discovery_window.devices_found
-
-        # Build a mapping of hints to discovered devices, matching one device per hint
-        # Required hints are matched first to ensure they are consumed before optional hints.
-        combined_hints = list(required_hints)
-        seen_hint_keys = {h.get_hint() for h in combined_hints}
-        for hint in device_hints:
-            hint_key = hint.get_hint()
-            if hint_key not in seen_hint_keys:
-                combined_hints.append(hint)
-                seen_hint_keys.add(hint_key)
-
-        matches = self._match_hints_to_discovered(combined_hints, discovered_devices)
-        query_hint_keys = {hint.get_hint() for hint in device_hints}
-        for hint, usn, device_info in matches:
-            found_devices[usn] = device_info
-            if hint.get_hint() in query_hint_keys:
-                matching_devices[usn] = device_info
-
-        # Add remaining discovered devices to the found list
-        for usn, device_detail in discovered_devices.items():
-            if usn not in found_devices:
-                found_devices[usn] = self._build_device_info_from_detail(device_detail)
-
-        # Check for missing required devices
-        if required_hints:
-            matched_hint_ids = {id(hint) for hint, _usn, _info in matches}
-
-            for devhint in required_hints:
-                if id(devhint) not in matched_hint_ids:
-                    missing_devices.append(devhint)
-
-        if len(missing_devices) > 0:
-            errmsg_list = [
-                "Error devices missing from configuration.",
-                "MISSING DEVICES:"
-            ]
-            for devhint in missing_devices:
-                errmsg_list.append("    %s" % devhint)
-            errmsg = os.linesep.join(errmsg_list)
-            self.logger.error(errmsg)
-            raise ConfigurationError(errmsg) from None
-
-        config_lookup = lscape._internal_get_upnp_device_config_lookup_table() # pylint: disable=protected-access
-
-        # Update root devices with discovered information
-        for usn, dval in matching_devices.items():
-            addr = dval[MSearchKeys.IP]
-            location = dval[MSearchKeys.LOCATION]
-            devhint = dval.get("HINT")
-            self._update_root_device(lscape, config_lookup, addr, location, devhint, dval)
-            usn = dval.get(MSearchKeys.USN)
-            if usn is None:
-                usn_dev = dval.get(MSearchKeys.USN_DEV)
-                usn_cls = dval.get(MSearchKeys.USN_CLS)
-                if usn_dev is not None and usn_cls is not None:
-                    usn = f"uuid:{usn_dev}::{usn_cls}"
-            self._register_root_device_notification(usn)
-
-        # Setup watchlist devices
-        if watchlist is not None and len(watchlist) > 0:
-            for hint in watchlist:
-                wdev = self.lookup_device_by_upnp_hint(hint)
-                if wdev is not None:
-                    self._cl_watched_devices[hint] = wdev.basedevice
-
-        self._log_scan_results(found_devices, matching_devices, missing_devices)
-
-        self._device_cache_update(matching_devices)
-
-        self._found_devices = found_devices
-        self._available_devices = matching_devices
-        self._unavailable_devices = missing_devices
-
-        self._start_all_threads()
-
-        return found_devices, matching_devices, missing_devices
 
     def shutdown(self):
         """
@@ -740,12 +569,12 @@ class UpnpCoordinator(CoordinatorBase):
         finally:
             self._coord_lock.release()
 
-        if self._presence is not None and self._presence.is_running:
-            self._presence.stop()
-            self._presence.cleanup()
         if self._presence is not None:
             for usn in registered_usns:
                 self._presence.unregister_root_device_notification_handler(usn, self._handle_root_device_notification)
+        if self._presence is not None and self._presence.is_running:
+            self._presence.stop()
+            self._presence.cleanup()
 
         self._running = False
 
@@ -757,10 +586,205 @@ class UpnpCoordinator(CoordinatorBase):
 
             :param usn: The USN of the device to wake.
             :param dev_hint: Additional hint information about the device.
-            
+
             :raises: NotImplementedError indicating this functionality is not yet implemented.
         """
         raise NotImplementedError("Device wakeup functionality is not yet implemented for UPnP coordinator")
+
+    def _add_discovered_device(self, udn: str, device_detail: UpnpDeviceDetail):
+        """
+            Adds a device that is not declared to the landscape (discovery mode).  The device is named from the
+            friendlyName of its description, its UPnP extension is attached and it is registered with the landscape.
+            A device whose extension cannot be attached is logged and not added.
+
+            :param udn: The normalized UDN of the device.
+            :param device_detail: The detail of the device from discovery.
+        """
+        lscape = self.landscape
+
+        with self.begin_locked_coordinator_scope() as locked:
+            if udn in self._cl_children:
+                return
+
+        try:
+            description = device_detail.description
+            if description is None:
+                # The search window did not get the description, it is needed for the name of the device
+                description = self._get_query_manager().query_device_description(device_detail.evidence.location)
+
+            name = udn
+            if description is not None and description.friendlyName:
+                name = description.friendlyName
+
+            device_config = {
+                "deviceType": INTEGRATION_CLASS_NETWORK_UPNP,
+                "name": name,
+                "USN": "uuid:{}".format(udn)
+            }
+
+            fid = FriendlyIdentifier("uuid:{}".format(udn), udn)
+            device = UpnpDevice(lscape, self, fid, INTEGRATION_CLASS_NETWORK_UPNP, device_config, udn)
+
+            with self.begin_locked_coordinator_scope() as locked:
+                if udn in self._cl_children:
+                    return
+                self._cl_children[udn] = device
+
+            self._attach_extension(device, device_detail, None)
+        except Exception: # pylint: disable=broad-except
+            # A discovered device that does not work is not added, the declared devices are not affected.
+            # ConfigurationError and SemanticError are BaseExceptions in this suite and are not caught here.
+            self.logger.error("The discovered UPnP device '{}' at {} could not be added:{}{}".format(
+                udn, device_detail.evidence.ip, os.linesep, traceback.format_exc()))
+            with self.begin_locked_coordinator_scope() as locked:
+                if udn not in self._cl_extensions:
+                    self._cl_children.pop(udn, None)
+            return
+
+        # The registration holds the landscape lock, it is not called with the coordinator lock held
+        lscape.layer_integration.register_discovered_device(self, fid, device)
+
+        self.logger.info("Added the discovered UPnP device '{}' ({}) at {}.".format(udn, name, device_detail.evidence.ip))
+
+        return
+
+    def _apply_activation_params(self, activation_params: LandscapeActivationParams):
+        """
+            Records the activation parameters that the coordinator uses.
+
+            :param activation_params: The activation parameters of the landscape.
+        """
+        self._allow_unknown_devices = getattr(activation_params, "allow_unknown_devices", False)
+        self._allow_missing_devices = getattr(activation_params, "allow_missing_devices", False)
+        return
+
+    def _attach_extension(self, device: UpnpDevice, device_detail: UpnpDeviceDetail, configinfo: Optional[dict]):
+        """
+            Creates the UPnP extension of a device that was found on the network and attaches it to the device.
+
+            :param device: The landscape device.
+            :param device_detail: The detail of the device from discovery.
+            :param configinfo: The declaration of the device, ``None`` for a discovered device.
+        """
+        evidence = device_detail.evidence
+        ip_addr = evidence.ip
+        location = evidence.location
+        udn = device.udn
+
+        with self.begin_locked_coordinator_scope() as locked:
+            already_attached = udn in self._cl_extensions
+
+        if already_attached:
+            # The device already has its extension, it was attached by an earlier discovery
+            return
+
+        docTree = device_description_load(location)
+        if docTree is None:
+            errmsg = "Unable to load the description of the UPnP device '{}' from {}.".format(udn, location)
+            raise RuntimeError(errmsg)
+
+        # {urn:schemas-upnp-org:device-1-0}root
+        namespaces = {"": UPNP_DEVICE1_NAMESPACE}
+
+        deviceDescParts = device_description_find_components(location, docTree, namespaces=namespaces)
+        devNode, urlBase, manufacturer, modelName, modelNumber, modelDescription = deviceDescParts
+
+        dev_extension = self._create_root_device(manufacturer, modelName, modelNumber, modelDescription)
+
+        dev_extension.record_description(ip_addr, urlBase, manufacturer, modelName, docTree, devNode,
+                                         namespaces=namespaces, upnp_recording=self._upnp_recording)
+
+        deviceinfo = self._build_device_info_from_detail(device_detail)
+
+        coord_ref = weakref.ref(self)
+        basedevice_ref = weakref.ref(device)
+
+        dev_extension.initialize(coord_ref, basedevice_ref, deviceinfo[MSearchKeys.USN_DEV], location, configinfo, deviceinfo)
+
+        dev_extension.refresh_description(ip_addr, self._factory, docTree.getroot(), namespaces=namespaces)
+        dev_extension.mark_alive()
+
+        device.attach_extension(UPNP_EXTENSION_KEY, dev_extension)
+        device.update_discovered_ipaddr(ip_addr)
+        device.update_match_table(self._match_table)
+        device.initialize_features()
+
+        lscape = self.landscape
+        lscape.layer_integration.register_device_extension_association(DeviceExtensionType.UPNP, device)
+
+        with self.begin_locked_coordinator_scope() as locked:
+            self._cl_extensions[udn] = dev_extension
+            if udn in self._cl_declarations and udn not in self._cl_matched_devices:
+                self._cl_matched_devices.append(udn)
+            if udn in self._cl_missing_devices:
+                self._cl_missing_devices.remove(udn)
+            if udn not in self._cl_found_devices:
+                self._cl_found_devices.append(udn)
+
+        return
+
+    def _build_device_info_from_detail(self, device_detail: UpnpDeviceDetail) -> dict:
+        """
+            Build a device info dictionary from a device detail object.
+
+            :param device_detail: The UPnP device detail object.
+
+            :returns: A dictionary in the format expected by the coordinator.
+        """
+        evidence = device_detail.evidence
+        ip_addr = evidence.ip
+        usn = evidence.usn
+        usn_dev, usn_cls = self._split_usn(usn)
+        if usn_dev is None:
+            usn_dev = evidence.usn_dev
+        if usn_cls is None:
+            usn_cls = evidence.usn_cls
+        ifname = get_interface_for_ip(ip_addr) if ip_addr else None
+
+        routes = {}
+        if ifname is not None and ip_addr is not None:
+            routes[ifname] = {
+                MSearchRouteKeys.IFNAME: ifname,
+                MSearchRouteKeys.IP: ip_addr
+            }
+
+        device_info = dict(evidence.other) if evidence.other is not None else {}
+        device_info.update({
+            MSearchKeys.IP: ip_addr,
+            MSearchKeys.LOCATION: evidence.location,
+            MSearchKeys.USN: usn,
+            MSearchKeys.USN_DEV: usn_dev,
+            MSearchKeys.USN_CLS: usn_cls,
+            MSearchKeys.ROUTES: routes
+        })
+
+        return device_info
+
+    def _collect_skipped_udns(self) -> set:
+        """
+            Collects the UDNs of the UPnP devices that the landscape configuration declares with 'skip: true'.
+            The configuration layer does not hand skipped declarations to the coordinator, in discovery mode
+            these devices are not added.
+
+            :returns: The set of normalized UDNs.
+        """
+        skipped = set()
+
+        lscape = self.landscape
+        layer_config = getattr(lscape, "layer_configuration", None)
+        landscape_info = getattr(layer_config, "landscape_info", None) if layer_config is not None else None
+
+        if isinstance(landscape_info, dict) and isinstance(landscape_info.get("apod", None), dict):
+            for section_items in landscape_info["apod"].values():
+                if not isinstance(section_items, list):
+                    continue
+                for item in section_items:
+                    if isinstance(item, dict) and item.get("deviceType", None) == INTEGRATION_CLASS_NETWORK_UPNP and item.get("skip", False):
+                        identifier = item.get("USN", None) or item.get("hint", None)
+                        if isinstance(identifier, str) and len(normalize_udn(identifier)) > 0:
+                            skipped.add(normalize_udn(identifier))
+
+        return skipped
 
     def _create_root_device(self, manufacturer: str, model_name: str, model_number: str, model_description: str) -> UpnpRootDevice:
         """
@@ -776,14 +800,12 @@ class UpnpCoordinator(CoordinatorBase):
             :returns: A upnp root device instance.
         """
         # Create a minimal device detail object for the factory method
-        from ccai.interop.protocols.upnp.model.upnpdevicedetail import UpnpDeviceDetail
         from ccai.interop.protocols.upnp.model.description.basic1devicedesc import Basic1DeviceDesc
-        from ccai.interop.protocols.upnp.model.description.deviceevidence import DeviceEvidence
         from ccai.interop.protocols.upnp.model.description.specversion import SpecVersion
-        
+
         # Create spec version (UPnP 1.0)
         spec_version = SpecVersion(major=1, minor=0)
-        
+
         # Create minimal device description with the provided parameters
         device_desc = Basic1DeviceDesc(
             specVersion=spec_version,
@@ -800,7 +822,7 @@ class UpnpCoordinator(CoordinatorBase):
             UPC="",
             presentationURL=""
         )
-        
+
         # Create minimal device evidence (this would normally come from discovery)
         device_evidence = DeviceEvidence(
             usn=f"uuid:{self._local_udn}::upnp:rootdevice",
@@ -811,10 +833,10 @@ class UpnpCoordinator(CoordinatorBase):
             other={},
             presence=self._presence
         )
-        
+
         # Create device detail object that the factory expects
         device_detail = UpnpDeviceDetail(device_desc, device_evidence)
-        
+
         dev = self._factory.create_root_device_instance(device_detail)
 
         if type(dev) is UpnpRootDevice:
@@ -870,111 +892,220 @@ class UpnpCoordinator(CoordinatorBase):
 
         return dev
 
-    def _device_cache_update(self, found_device: dict):
+    def _describe_declaration(self, device_info: dict) -> str:
         """
-            Updates the on-disk cache with information about the devices
-            that were discovered.
+            Creates a short description of a device declaration for messages.
 
-            :param found_device: Mapping of device hints to device data.
+            :param device_info: The device declaration.
+
+            :returns: The description.
         """
-        if not os.path.exists(self._upnp_cache_dir):
-            os.makedirs(self._upnp_cache_dir)
+        desc_parts = []
+        for key in ("name", "USN", "hint"):
+            if key in device_info:
+                desc_parts.append("{}={}".format(key, device_info[key]))
+        desc = " ".join(desc_parts)
+        return desc
 
-        for fdev_usn in found_device:
-            fdev_info = found_device[fdev_usn]
-            # The USN is device-controlled (SSDP NOTIFY / M-SEARCH replies), so it
-            # must be sanitized before use as a filename. Replacing path separators
-            # neutralizes both "../" traversal and absolute-path overrides, keeping
-            # the write inside the cache directory.
-            safe_usn = fdev_usn.replace(os.sep, "_").replace("/", "_").replace("\\", "_")
-            fdev_filename = os.path.join(self._upnp_cache_dir, safe_usn)
-            with open(fdev_filename, 'w') as dcf:
-                yaml.dump(fdev_info, dcf)
+    def _discover_devices(self) -> Dict[str, UpnpDeviceDetail]:
+        """
+            Starts the presence, if it is not running, and runs an SSDP discovery window.  When devices are
+            declared and unknown devices are not allowed, the window ends once all the declared devices are found.
+
+            :returns: The devices that were found, normalized UDN -> device detail (the first reply for a UDN).
+        """
+        with self.begin_locked_coordinator_scope() as locked:
+            declared_udns = list(self._cl_declarations.keys())
+            exclude_interfaces = list(self._excluded_interfaces)
+
+        if not self._presence.is_running:
+            # Filter out excluded interfaces from presence monitoring
+            presence_interfaces = [ifname for ifname in self._presence.presence_interfaces
+                                   if ifname not in exclude_interfaces]
+            self._presence.start(presence_interfaces=presence_interfaces)
+
+        limit_to = None
+        if len(declared_udns) > 0 and not self._allow_unknown_devices:
+            limit_to = [UpnpDeviceHint(udn) for udn in declared_udns]
+
+        discovery_window = self._presence.discover_devices(limit_to=limit_to, window_length=self._discovery_window)
+        discovery_window.wait()
+
+        discovered_by_usn = discovery_window.devices_found
+
+        discovered = self._match_discovered_by_udn(discovered_by_usn)
+
+        return discovered
+
+    def _get_query_manager(self) -> DeviceQueryManager:
+        """
+            Gets the device query manager that loads device descriptions, it is created on first use.
+
+            :returns: The device query manager.
+        """
+        with self.begin_locked_coordinator_scope() as locked:
+            if self._query_manager is None:
+                self._query_manager = DeviceQueryManager()
+            query_manager = self._query_manager
+
+        return query_manager
+
+    def _handle_root_device_notification(self, ifname: str, from_ip: str, usn: str, nt: str, nts: str, msg_info: dict):
+        """
+            Handles root device notifications received by the UpnpPresence.  An alive notification marks a known device
+            alive, attaches a declared device that was missing, or (discovery mode) adds a device that is not declared.
+            A byebye notification marks a known device unavailable, the device stays in the landscape.  Notifications
+            for a known device from another address than the device's address are ignored.
+
+            :param ifname: Interface name the notification was received on.
+            :param from_ip: The IP address of the sender.
+            :param usn: The USN from the notification.
+            :param nt: The NT value from the notification.
+            :param nts: The NTS value from the notification.
+            :param msg_info: The parsed notification headers.
+        """
+        usn_device, usn_class = self._split_usn(usn)
+        if usn_device is None or usn_class is None:
+            self.logger.warning("Malformed USN in notification: %s", usn)
+            return
+
+        if usn_class != "upnp:rootdevice":
+            return
+
+        udn = normalize_udn(usn_device)
+
+        extension = None
+        device = None
+        with self.begin_locked_coordinator_scope() as locked:
+            extension = self._cl_extensions.get(udn, None)
+            device = self._cl_children.get(udn, None)
+            skipped = udn in self._cl_skipped_udns
+            pending = udn in self._cl_pending_attach
+
+        if extension is not None:
+            known_ip = device.discovered_ipaddr if isinstance(device, UpnpDevice) else extension.IPAddress
+            if known_ip is not None and from_ip != known_ip:
+                self.logger.warning("Ignoring the {} notification for the UPnP device '{}' from {}, the device is at {}.".format(
+                    nts, udn, from_ip, known_ip))
+                return
+
+            if nts == "ssdp:alive":
+                extension.mark_alive()
+            elif nts == "ssdp:byebye":
+                extension.mark_byebye()
+
+        elif nts == "ssdp:alive" and not skipped and not pending:
+            # A declared device that was missing, or a device that is not declared in discovery mode
+            if device is not None or self._allow_unknown_devices:
+                location = msg_info.get(MSearchKeys.LOCATION, None)
+                location_host = None
+                if location is not None:
+                    try:
+                        location_host = urlparse(location).hostname
+                    except ValueError:
+                        location_host = None
+
+                if location_host is None or location_host != from_ip:
+                    self.logger.info("Ignoring the alive notification for the UPnP device '{}' from {} with LOCATION {}.".format(
+                        udn, from_ip, location))
+                    return
+
+                with self.begin_locked_coordinator_scope() as locked:
+                    if udn in self._cl_pending_attach or udn in self._cl_extensions:
+                        return
+                    self._cl_pending_attach.add(udn)
+
+                # The description is fetched by a worker of the presence, not on the receive thread
+                self._presence.dispatch_work(self._process_alive_of_new_device, (udn, usn, from_ip, location, dict(msg_info)))
 
         return
 
-    def _device_cache_verify_device_info(self, device_hint: str, device_filename: str, device_info: dict):
-        """
-            Verifies cached device information by loading the device description and ensuring the UDN matches the expected hint.
-
-            :param device_hint: The identifier hint for the device.
-            :param device_filename: Path to the cached device file.
-            :param device_info: Parsed device information from the cache.
-
-            :returns: ``True`` if the cached information is valid.
-        """
-
-        valid = False
-
-        if MSearchKeys.USN_DEV in device_info and "LOCATION" in device_info:
-            location_url = device_info["LOCATION"]
-
-            try:
-                dev_desc = device_description_load(location_url)
-                if dev_desc is not None:
-                    namespaces = {"": UPNP_DEVICE1_NAMESPACE}
-
-                    root_element = dev_desc.getroot()
-                    udn_element = root_element.find("device/UDN", namespaces=namespaces)
-                    if udn_element is not None:
-                        udn_full = udn_element.text.lstrip("uuid:")
-                        if udn_full.find(device_hint) < 0:
-                            try:
-                                os.remove(device_filename)
-                            except FileNotFoundError:
-                                pass  # File already removed or doesn't exist
-                        else:
-                            valid = True
-            except ConnectionError:
-                # The device is unreachable so the cache entry cannot be verified; 'valid' stays False and the
-                # stale cache file is removed below.
-                pass
-
-        # If we can't connect to validate, remove the cached file
-        if not valid:
-            try:
-                os.remove(device_filename)
-            except FileNotFoundError:
-                pass  # File already removed or doesn't exist
-
-        return valid
-
-    def _log_scan_results(self, found_devices: dict, matching_devices:dict , missing_devices: list):
+    def _log_scan_results(self, discovered: Dict[str, UpnpDeviceDetail], missing: List[str]):
         """
             Logs the results of the device scan.
 
-            :param found_devices: A list of found devices.
-            :param matching_devices: A list of devices matching the expected devices listed in the upnp_hint_list.
-            :param missing_devices: A list of USN(s) for devices that were not found.
+            :param discovered: The devices that were found, normalized UDN -> device detail.
+            :param missing: The normalized UDNs of the declared devices that were not found.
         """
+        with self.begin_locked_coordinator_scope() as locked:
+            matched = list(self._cl_matched_devices)
+
         devmsg_lines = ["FOUND DEVICES:"]
-        for dkey, dval in found_devices.items():
-            hint = dval.get("HINT") if isinstance(dval, dict) else None
-            if hint is not None:
-                devmsg_lines.append("    %s (hint=%s)" % (dkey, hint))
-            else:
-                devmsg_lines.append("    %s" % dkey)
+        for udn, device_detail in discovered.items():
+            devmsg_lines.append("    %s (ip=%s)" % (udn, device_detail.evidence.ip))
         devmsg_lines.append("")
 
         devmsg_lines.append("MATCHING DEVICES:")
-        for dkey, dval in matching_devices.items():
-            hint = dval.get("HINT") if isinstance(dval, dict) else None
-            if hint is not None:
-                devmsg_lines.append("    %s (hint=%s)" % (dkey, hint))
-            else:
-                devmsg_lines.append("    %s" % dkey)
+        for udn in matched:
+            devmsg_lines.append("    %s" % udn)
         devmsg_lines.append("")
 
-        if len(missing_devices) > 0:
+        if len(missing) > 0:
             devmsg_lines.append("MISSING DEVICES:")
-            for dkey in missing_devices:
-                devmsg_lines.append("    %s" % dkey)
+            for udn in missing:
+                devmsg_lines.append("    %s" % udn)
             devmsg_lines.append("")
 
         devmsg = os.linesep.join(devmsg_lines)
         self.logger.info(devmsg)
 
         return
+
+    def _lookup_extension_by_udn(self, udn: str, lookup_name: str, lookup_key: str) -> Union[UpnpRootDevice, None]:
+        """
+            Looks up the UPnP extension of a device by its normalized UDN.
+
+            :param udn: The normalized UDN.
+            :param lookup_name: The name of the public lookup method, for the debug message.
+            :param lookup_key: The key that was passed to the public lookup method, for the debug message.
+
+            :returns: The UPnP extension or None
+        """
+        found = None
+
+        self._coord_lock.acquire()
+        try:
+            found = self._cl_extensions.get(udn, None)
+
+            if found is None:
+                errmsg_lines = [
+                    "{} did not find a device for {}.".format(lookup_name, lookup_key),
+                    "DEVICE UDN(s):"
+                ]
+                for nxtudn in self._cl_extensions.keys():
+                    errmsg_lines.append("    {}".format(nxtudn))
+                errmsg = os.linesep.join(errmsg_lines)
+                self.logger.debug(errmsg)
+        finally:
+            self._coord_lock.release()
+
+        return found
+
+    def _match_discovered_by_udn(self, discovered_by_usn: Dict[str, UpnpDeviceDetail]) -> Dict[str, UpnpDeviceDetail]:
+        """
+            Indexes the devices found by a discovery window by their normalized UDN.  Matching is on the UDN only,
+            the first device detail found for a UDN is kept and entries without a device part are skipped.
+
+            :param discovered_by_usn: The devices found, USN -> device detail.
+
+            :returns: The devices found, normalized UDN -> device detail.
+        """
+        discovered = {}
+
+        for usn, device_detail in discovered_by_usn.items():
+            if usn is None or len(usn) == 0:
+                self.logger.debug("Discovered device entry has no USN; skipping.")
+                continue
+
+            udn = normalize_udn(usn)
+            if len(udn) == 0:
+                self.logger.debug("Discovered device entry has a USN without a device part (%s); skipping.", usn)
+                continue
+
+            if udn not in discovered:
+                discovered[udn] = device_detail
+
+        return discovered
 
     def _normalize_name(self, name: str) -> str:
         """
@@ -991,74 +1122,38 @@ class UpnpCoordinator(CoordinatorBase):
 
         return normal_name
 
-    def _process_device_alive_notification(self, ip_addr, usn_device: str, host: str, request_info: dict):
+    def _process_alive_of_new_device(self, udn: str, usn: str, from_ip: str, location: str, msg_info: dict):
         """
-            Processes a device alive notification when given the USN and dictionary of header keys and values.
+            Runs on a worker of the presence for an alive notification of a device that has no extension yet: a declared
+            device that was missing is attached, a device that is not declared is added in discovery mode.
 
-            :param ip_addr: The IP address of the device.
-            :param usn_device: The USN of the device which the notification is from.
-            :param host: The host header from the notification.
-            :param request_info: The headers from the notification request.
+            :param udn: The normalized UDN of the device.
+            :param usn: The USN from the notification.
+            :param from_ip: The IP address of the sender.
+            :param location: The LOCATION of the device description.
+            :param msg_info: The parsed notification headers.
         """
-
-        if MSearchKeys.LOCATION not in request_info:
-            self.logger.error("Device alive notification missing LOCATION header for USN: %s", usn_device)
-            return
-
-        location = request_info[MSearchKeys.LOCATION]
-
-        # Get a reference to the landscape
-        lscape = self.landscape
-
-        self._activate_root_device(lscape, usn_device, ip_addr, location, request_info)
-
-        return
-
-    def _process_device_byebye_notification(self, ip_addr, usn_device: str, host: str, request_info: dict):
-        """
-            Processes a device byebye notification when given the USN and dictionary of header keys and values.
-
-            :param ip_addr: The IP address of the device.
-            :param usn_device: The USN of the device which the notification is from.
-            :param host: The host header from the notification.
-            :param request_info: The headers from the notification request.
-        """
-
-        location = "Unknown"
-        if MSearchKeys.LOCATION in request_info:
-            location = request_info[MSearchKeys.LOCATION]
-
-        # Get a reference to the landscape
-        lscape = self.landscape
-
-        self._deactivate_root_device(lscape, usn_device, ip_addr, location, request_info)
-
-        return
-
-    def _register_root_device_notification(self, usn: Optional[str]):
-        """
-            Register for root device notifications for a given USN.
-
-            :param usn: The full USN string for the device.
-        """
-        if self._presence is None or usn is None:
-            return
-
-        usn_device, usn_class = self._split_usn(usn)
-        if usn_device is not None and usn_class is not None:
-            usn = f"uuid:{usn_device}::{usn_class}"
-
-        should_register = False
-        self._coord_lock.acquire()
         try:
-            if usn not in self._cl_registered_root_device_notifications:
-                self._cl_registered_root_device_notifications.add(usn)
-                should_register = True
-        finally:
-            self._coord_lock.release()
+            device_desc = self._get_query_manager().query_device_description(location)
+            if device_desc is None:
+                self.logger.info("Unable to get the description of the UPnP device '{}' from {}.".format(udn, location))
+                return
 
-        if should_register:
-            self._presence.register_root_device_notification_handler(usn, self._handle_root_device_notification)
+            evidence = DeviceEvidence(usn=usn, status="alive", server=msg_info.get(MSearchKeys.SERVER, None), location=location,
+                                      ip=from_ip, other=msg_info, presence=self._presence)
+            device_detail = UpnpDeviceDetail(device_desc, evidence)
+
+            device = self.lookup_device_by_key(udn)
+            if device is not None:
+                with self.begin_locked_coordinator_scope() as locked:
+                    configinfo = self._cl_declarations.get(udn, None)
+                self._attach_extension(device, device_detail, configinfo)
+                self.logger.info("The declared UPnP device '{}' that was missing is now available at {}.".format(udn, from_ip))
+            elif self._allow_unknown_devices:
+                self._add_discovered_device(udn, device_detail)
+        finally:
+            with self.begin_locked_coordinator_scope() as locked:
+                self._cl_pending_attach.discard(udn)
 
         return
 
@@ -1076,341 +1171,60 @@ class UpnpCoordinator(CoordinatorBase):
         if usn and "::" in usn:
             parts = usn.split("::")
             if len(parts) >= 1 and parts[0]:
-                usn_device = parts[0].lstrip("uuid:")
+                usn_device = parts[0].removeprefix("uuid:")
             if len(parts) >= 2:
                 usn_class = parts[1]
 
         return usn_device, usn_class
 
-    def _handle_root_device_notification(self, ifname: str, from_ip: str, usn: str, nt: str, nts: str, msg_info: dict):
+    def _start_presence_notifications(self):
         """
-            Handles root device notifications received by the UpnpPresence.
-
-            :param ifname: Interface name the notification was received on.
-            :param from_ip: The IP address of the sender.
-            :param usn: The USN from the notification.
-            :param nt: The NT value from the notification.
-            :param nts: The NTS value from the notification.
-            :param msg_info: The parsed notification headers.
+            Registers for the root device notifications of the presence, so the coordinator follows devices that
+            become unavailable or available again, and (discovery mode) devices that announce themselves later.
         """
-        usn_device, usn_class = self._split_usn(usn)
-        if usn_device is None or usn_class is None:
-            self.logger.warning("Malformed USN in notification: %s", usn)
-            return
+        should_register = False
 
-        request_info = dict(msg_info)
-        request_info[MSearchKeys.IP] = from_ip
-        request_info[MSearchKeys.USN] = usn
-        request_info[MSearchKeys.USN_DEV] = usn_device
-        request_info[MSearchKeys.USN_CLS] = usn_class
+        with self.begin_locked_coordinator_scope() as locked:
+            self._running = True
+            if ROOT_DEVICE_NOTIFICATION_ANY not in self._cl_registered_root_device_notifications:
+                self._cl_registered_root_device_notifications.add(ROOT_DEVICE_NOTIFICATION_ANY)
+                should_register = True
 
-        if ifname is None:
-            ifname = get_interface_for_ip(from_ip)
-
-        if ifname is not None:
-            request_info[MSearchKeys.ROUTES] = {
-                ifname: {
-                    MSearchRouteKeys.IFNAME: ifname,
-                    MSearchRouteKeys.IP: from_ip
-                }
-            }
-
-        host = request_info.get("HOST", "")
-
-        if nts == "ssdp:alive" and usn_class == "upnp:rootdevice":
-            self._process_device_alive_notification(from_ip, usn_device, host, request_info)
-            self._coord_lock.acquire()
-            try:
-                if usn is not None:
-                    self._available_devices[usn] = request_info
-                    self._found_devices[usn] = request_info
-                if usn in self._unavailable_devices:
-                    self._unavailable_devices.remove(usn)
-            finally:
-                self._coord_lock.release()
-        elif nts == "ssdp:byebye" and usn_class == "upnp:rootdevice":
-            self._process_device_byebye_notification(from_ip, usn_device, host, request_info)
-            self._coord_lock.acquire()
-            try:
-                if usn in self._available_devices:
-                    del self._available_devices[usn]
-                if usn not in self._unavailable_devices:
-                    self._unavailable_devices.append(usn)
-            finally:
-                self._coord_lock.release()
+        if should_register:
+            self._presence.register_root_device_notification_handler(ROOT_DEVICE_NOTIFICATION_ANY, self._handle_root_device_notification)
 
         return
 
-    def _process_service_alive_notification(self, ip_addr, usn_device: str, usn_class: str, host: str, request_info: dict):
+    def _udn_from_declaration(self, device_info: Dict[str, Any]) -> str:
         """
-            Handles a service alive notification for a UPNP service.
+            Gets the normalized UDN of a device declaration.  The 'USN' of the declaration is the UDN of the device,
+            'hint' is accepted as an alias of the UDN.
 
-            :param ip_addr: IP address of the device.
-            :param usn_device: Device USN value.
-            :param usn_class: Service class USN value.
-            :param host: Host header from the notification.
-            :param request_info: Dictionary of header values from the request.
+            :param device_info: The device declaration.
+
+            :returns: The normalized UDN.
+
+            :raises ConfigurationError: When the declaration has no UDN, or 'USN' and 'hint' name different devices.
         """
-        return
+        usn_value = device_info.get("USN", None)
+        hint_value = device_info.get("hint", None)
 
-    def _process_service_byebye_notification(self, ip_addr, usn_device: str, usn_class: str, host: str, request_info: dict):
-        """
-            Handles a service byebye notification for a UPNP service.
+        usn_udn = normalize_udn(usn_value) if isinstance(usn_value, str) else ""
+        hint_udn = normalize_udn(hint_value) if isinstance(hint_value, str) else ""
 
-            :param ip_addr: IP address of the device.
-            :param usn_device: Device USN value.
-            :param usn_class: Service class USN value.
-            :param host: Host header from the notification.
-            :param request_info: Dictionary of header values from the request.
-        """
-        return
+        errmsg = None
+        if len(usn_udn) == 0 and len(hint_udn) == 0:
+            errmsg = "A 'network/upnp' device declaration must have a 'USN' (the UDN of the device) or a 'hint' (an alias of the UDN)."
+        elif len(usn_udn) > 0 and len(hint_udn) > 0 and usn_udn != hint_udn:
+            errmsg = "The 'USN' and the 'hint' of a 'network/upnp' device declaration name different devices."
 
-    def _start_all_threads(self):
-        """
-            Starts the UPnP coordinator in presence-driven mode.
-        """
-        self._running = True
+        if errmsg is not None:
+            errmsg_lines = [errmsg, "DEVICE:"]
+            for key, val in device_info.items():
+                errmsg_lines.append("    {}: {}".format(key, val))
+            errmsg = os.linesep.join(errmsg_lines)
+            raise ConfigurationError(errmsg)
 
-        if self._presence is None:
-            return
+        udn = usn_udn if len(usn_udn) > 0 else hint_udn
 
-        for devinfo in self._available_devices.values():
-            usn = devinfo.get(MSearchKeys.USN)
-            if usn is None:
-                usn_dev = devinfo.get(MSearchKeys.USN_DEV)
-                usn_cls = devinfo.get(MSearchKeys.USN_CLS)
-                if usn_dev is not None and usn_cls is not None:
-                    usn = f"uuid:{usn_dev}::{usn_cls}"
-            self._register_root_device_notification(usn)
-
-        return
-
-    def _activate_root_device(self, lscape: "Landscape", usn_device: str, ip_addr: str, location: str, deviceinfo: dict):
-        """
-            Marks a device as active or creates it if unknown devices are
-            allowed.
-
-            :param lscape: The landscape instance.
-            :param usn_device: Device USN string.
-            :param ip_addr: IP address of the device.
-            :param location: Location URL of the device description.
-            :param deviceinfo: Parsed device information from discovery.
-        """
-
-        dev = self.lookup_device_by_upnp_usn(usn_device)
-        if dev is not None:
-            # Mark the device active
-            dev.mark_alive()
-        elif self._allow_unknown_devices:
-            config_lookup = lscape._internal_get_upnp_device_config_lookup_table() # pylint: disable=protected-access
-
-            usn_dev = deviceinfo[MSearchKeys.USN_DEV]
-
-            marked_as_skip = False
-            if usn_dev in config_lookup:
-                configinfo = config_lookup[usn_dev]
-                if "skip" in configinfo and configinfo["skip"]:
-                    marked_as_skip = True
-
-            if not marked_as_skip:
-                devhint = None
-                self._coord_lock.acquire()
-                try:
-                    devhint = self._cl_usn_to_hint.get(usn_device)
-                finally:
-                    self._coord_lock.release()
-
-                if devhint is not None:
-                    self._update_root_device(lscape, config_lookup, ip_addr, location, devhint, deviceinfo)
-
-        return
-
-    def _deactivate_root_device(self, lscape: "Landscape", usn_device: str, ip_addr: str, location: str, deviceinfo: dict):
-        """
-            Marks a device as inactive when a byebye notification is
-            received.
-
-            :param lscape: The landscape instance.
-            :param usn_device: Device USN string.
-            :param ip_addr: IP address of the device.
-            :param location: Location URL of the device description.
-            :param deviceinfo: Parsed device information from discovery.
-        """
-        dev = self.lookup_device_by_upnp_usn(usn_device)
-        if dev is not None:
-            # Mark the device inactive
-            dev.mark_byebye()
-
-        return
-
-    def _update_root_device(self, lscape, config_lookup: dict, ip_addr: str, location: str, devhint: str, deviceinfo: dict):
-        """
-            Updates a UPNP root device.
-
-            :param lscape: The landscape singleton instance.
-            :param config_lookup: A configuration lookup table that can be used to lookup configuration information for upnp devices.
-            :param ip_addr: The IP address of the device to update.
-            :param location: The location URL associated with the device.
-            :param deviceinfo: The device information from the msearch response headers.
-            :param devhint: The identifier hint used to identify the device.
-        """
-
-        usn_dev = deviceinfo.get(MSearchKeys.USN_DEV)
-        if usn_dev:
-            try:
-                usn_cls = deviceinfo.get(MSearchKeys.USN_CLS)
-                if usn_cls is None:
-                    usn_full = deviceinfo.get(MSearchKeys.USN)
-                    _, usn_cls = self._split_usn(usn_full)
-                if usn_cls is None:
-                    usn_cls = "upnp:rootdevice"
-
-                configinfo = None
-                if usn_dev in config_lookup:
-                    configinfo = config_lookup[usn_dev]
-
-                docTree = device_description_load(location)
-
-                try:
-                    # {urn:schemas-upnp-org:device-1-0}root
-                    namespaces = {"": UPNP_DEVICE1_NAMESPACE}
-
-                    deviceDescParts = device_description_find_components(location, docTree, namespaces=namespaces)
-                    devNode, urlBase, manufacturer, modelName, modelNumber, modelDescription = deviceDescParts
-
-                    dev_extension = None
-                    skip_device = False
-                    should_refresh = False
-                    
-                    # Acquire the lock before we decide if the location exists in the children table
-                    self._coord_lock.acquire()
-                    try:
-                        if location not in self._cl_children:
-                            # Unlock while we do some expensive stuff, we have already decided to
-                            # create the device
-                            self._coord_lock.release()
-                            try:
-                                try:
-                                    # We create the device
-                                    dev_extension = self._create_root_device(manufacturer, modelName, modelNumber, modelDescription)
-                                except Exception:
-                                    # Handle potential None values in error message formatting
-                                    mfg_str = manufacturer if manufacturer is not None else "<unknown>"
-                                    name_str = modelName if modelName is not None else "<unknown>"
-                                    model_str = modelNumber if modelNumber is not None else "<unknown>"
-                                    desc_str = modelDescription if modelDescription is not None else "<unknown>"
-                                    errmsg = "ERROR: Unable to create device mfg=%s name=%s model=%s desc=%s\nTRACEBACK:\n" % (mfg_str, name_str, model_str, desc_str)
-                                    errmsg += traceback.format_exc()
-                                    self.logger.error(errmsg)
-                                    raise
-
-                                if isinstance(dev_extension, UpnpRootDevice):
-                                    dev_extension.record_description(ip_addr, urlBase, manufacturer, modelName, docTree, devNode, namespaces=namespaces, upnp_recording=self._upnp_recording)
-
-                                coord_ref = weakref.ref(self)
-
-                                basedevice: LandscapeDevice = lscape._internal_lookup_device_by_hint(devhint)
-                                if basedevice is None:
-                                    if self._allow_unknown_devices:
-                                        dev_type = "network/upnp"
-                                        dev_config_info = {
-                                            "deviceType": dev_type,
-                                            "deviceClass": "unknown",
-                                            "upnp": {
-                                                "hint": usn_dev,
-                                                "modelName": modelName,
-                                                "modelNumber": modelNumber
-                                            },
-                                            "USN_DEV": usn_dev,
-                                            "USN_CLS": usn_cls
-                                        }
-                                        dfid = FriendlyIdentifier(usn_dev, devhint)
-                                        basedevice = lscape._create_landscape_device(dfid, dev_type, dev_config_info)
-                                    else:
-                                        skip_device = True
-
-                                if basedevice is not None:
-                                    basedevice.update_full_identifier(usn_dev)
-                                    basedevice = lscape._enhance_landscape_device(basedevice, dev_extension)
-
-                                    basedevice_ref = weakref.ref(basedevice)
-
-                                    dev_extension.initialize(coord_ref, basedevice_ref, usn_dev, location, configinfo, deviceinfo)
-
-                                    # Refresh the description
-                                    dev_extension.refresh_description(ip_addr, self._factory, docTree.getroot(), namespaces=namespaces)
-                                    dev_extension.mark_alive()
-
-                                    basedevice.attach_extension("upnp", dev_extension)
-
-                                    basedevice.initialize_features()
-                                    basedevice.update_match_table(self._match_table)
-
-                                    lscape._internal_activate_device(devhint)
-                            finally:
-                                self._coord_lock.acquire()
-
-                            if skip_device:
-                                infomsg = "Skipping device usn={} location={}".format(usn_dev, location)
-                                self.logger.info(infomsg)
-                            # If the device is still not in the table, add it
-                            elif location not in self._cl_children:
-                                self._cl_children[location] = dev_extension
-
-                            self._cl_usn_to_hint[usn_dev] = devhint
-
-                        else:
-                            dev_extension = self._cl_children[location]
-                            should_refresh = True
-                    finally:
-                        self._coord_lock.release()
-
-                    if should_refresh and dev_extension is not None:
-                        # Refresh the description
-                        dev_extension.refresh_description(ip_addr, self._factory, docTree.getroot(), namespaces=namespaces)
-
-                except SemanticError:
-                    # Always allow semantic errors to propagate, semantic errors represent
-                    # misuse of a test framework API and can be definitively classified
-                    # as a test code bug that needs to be fixed.
-                    raise
-
-                except Exception:  # Allow system exceptions like KeyboardInterrupt to propagate
-                    exmsg = traceback.format_exc()
-                    errmsg_lines = [
-                        "ERROR: Unable to create or initialize device for. IP: %s LOCATION: %s" % (ip_addr, location),
-                        exmsg
-                    ]
-                    for k, v in deviceinfo.items():
-                        errmsg_lines.append("    %s: %s" % (k, v))
-
-                    errmsg = os.linesep.join(errmsg_lines)
-                    self.logger.error(errmsg)
-
-            except SemanticError:
-                # Always allow semantic errors to propagate, semantic errors represent
-                # misuse of a test framework API and can be definitively classified
-                # as a test code bug that needs to be fixed.
-                raise
-
-            except Exception:  # Allow system exceptions like KeyboardInterrupt to propagate
-                exmsg = traceback.format_exc()
-                errmsg_lines = [
-                    "ERROR: Unable to load device description for. IP: %s LOCATION: %s" % (ip_addr, location),
-                    exmsg
-                ]
-                for k, v in deviceinfo.items():
-                    errmsg_lines.append("    %s: %s" % (k, v))
-
-                errmsg = os.linesep.join(errmsg_lines)
-                self.logger.error(errmsg)
-
-        usn = deviceinfo.get(MSearchKeys.USN)
-        if usn is None:
-            usn_dev = deviceinfo.get(MSearchKeys.USN_DEV)
-            usn_cls = deviceinfo.get(MSearchKeys.USN_CLS)
-            if usn_dev is not None and usn_cls is not None:
-                usn = f"uuid:{usn_dev}::{usn_cls}"
-        self._register_root_device_notification(usn)
-
-        return
+        return udn

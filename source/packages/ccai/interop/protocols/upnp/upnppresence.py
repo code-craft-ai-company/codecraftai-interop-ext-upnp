@@ -26,7 +26,6 @@ import weakref
 from urllib.parse import urlparse
 
 from datetime import datetime, timedelta
-from io import BytesIO
 
 import requests
 
@@ -41,6 +40,7 @@ from ccai.networking.constants import HTTP1_1_LINESEP, HTTP1_1_END_OF_HEADER
 from ccai.networking.multicast import create_multicast_listener_socket_for_iface
 from ccai.networking.interfaces import (
     get_all_ipv4_interfaces,
+    get_correspondance_interface,
     get_correspondance_ip_address,
     get_ipv4_address,
     get_interface_for_ip,
@@ -66,6 +66,55 @@ REGEX_NOTIFY_HEADER = re.compile(r"NOTIFY\s+\*\s+HTTP/1")
 REGEX_SUBSCRIPTION_TIMEOUT = re.compile("^Second-([0-9]+|infinite)", flags=re.IGNORECASE)
 
 logger = getEnhancedLogger()
+
+# The timeout of the listening sockets, the receive loops wake up at this interval to check if the
+# presence is still running so 'stop' returns promptly
+UPNP_SOCKET_POLL_TIMEOUT = 1.0
+
+# The time that 'stop' waits for each thread of the presence to end
+UPNP_THREAD_JOIN_TIMEOUT = 5.0
+
+# The time that the M-SEARCH thread waits before it creates a new socket after a socket error
+UPNP_SOCKET_ERROR_BACKOFF = 1.0
+
+# The limits for the subscription event (GENA NOTIFY) requests that devices send to the callback sockets
+UPNP_CALLBACK_MAX_HEADER_SIZE = 8192
+UPNP_CALLBACK_MAX_BODY_SIZE = 256 * 1024
+UPNP_CALLBACK_READ_CHUNK_SIZE = 65536
+UPNP_CALLBACK_DEADLINE = 30.0
+
+# The USN key that a root device notification handler is registered under to receive the notifications
+# of every root device, such as a coordinator that discovers devices that are not declared
+ROOT_DEVICE_NOTIFICATION_ANY = "*"
+
+UPNP_CALLBACK_RESPONSE_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+UPNP_CALLBACK_RESPONSE_PRECONDITION_FAILED = b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+UPNP_CALLBACK_RESPONSE_TOO_LARGE = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+class UpnpDispatchLooper(Looper):
+    """
+        The worker of the :class:`UpnpPresence` dispatch pool.  It runs the work packets that the presence
+        queues, a work packet is a ``(callable, args)`` tuple.
+    """
+
+    def loop(self, packet) -> bool:
+        """
+            Runs a work packet.  An exception raised by the work is logged, so the worker keeps serving
+            the queue.
+
+            :param packet: The ``(callable, args)`` work packet.
+
+            :returns: ``True`` so the worker continues with the next work packet.
+        """
+        work_func, work_args = packet
+
+        try:
+            work_func(*work_args)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("UpnpPresence: Error while running a dispatch work packet %r.", work_func)
+
+        return True
 
 
 class SsdpProtocol:
@@ -540,6 +589,12 @@ class UpnpPresence:
                 recipients = [r for r in self._root_device_notifications_by_usn[usn]]
             else:
                 recipients = []
+
+            # The handlers registered for every root device also get the notification
+            if usn != ROOT_DEVICE_NOTIFICATION_ANY and ROOT_DEVICE_NOTIFICATION_ANY in self._root_device_notifications_by_usn:
+                for any_recipient in self._root_device_notifications_by_usn[ROOT_DEVICE_NOTIFICATION_ANY]:
+                    if any_recipient not in recipients:
+                        recipients.append(any_recipient)
         finally:
             self._lock.release()
 
@@ -550,6 +605,23 @@ class UpnpPresence:
             except Exception as ex:
                 # Log callback errors but don't let them stop other callbacks
                 logger.error("Error in root device notification callback: %s", ex)
+
+        return
+
+    def dispatch_work(self, work_func: Callable, work_args: tuple):
+        """
+            Queues work to run on a worker of the presence dispatch pool, so work that is triggered by a
+            notification (such as fetching a device description) does not run on a receive thread.  When
+            the presence is not running, the work runs on the calling thread.
+
+            :param work_func: The function to call.
+            :param work_args: The arguments to call the function with.
+        """
+        dispatch_pool = self._dispatch_pool
+        if dispatch_pool is not None and self._running:
+            dispatch_pool.push_work((work_func, work_args))
+        else:
+            work_func(*work_args)
 
         return
 
@@ -819,8 +891,24 @@ class UpnpPresence:
 
                     if st == 'upnp:rootdevice':
                         usn = reply_info["USN"]
-                        server = reply_info["SERVER"]
-                        location = reply_info["LOCATION"]
+                        server = reply_info.get("SERVER", None)
+                        location = reply_info.get("LOCATION", None)
+
+                        if location is None:
+                            logger.debug(f"REPLY: from={from_ip} usn={usn} LOCATION=<not found>, the reply is ignored.")
+                            return
+
+                        # The description is only fetched from the device that replied, a LOCATION on
+                        # another host is not followed
+                        location_host = None
+                        try:
+                            location_host = urlparse(location).hostname
+                        except ValueError:
+                            location_host = None
+
+                        if location_host != from_ip:
+                            logger.info(f"REPLY: from={from_ip} usn={usn} has a LOCATION on another host ({location}), the reply is ignored.")
+                            return
 
                         # Update our active device tables with then newly discovered device, pass along the 'ssdp:alive'
                         # notification subtype as a constant.  If a device replies to m-search requests, it is considered alive.
@@ -851,15 +939,14 @@ class UpnpPresence:
                         # to the any active search windows.
                         if len(active_search_windows):
                             device_evidence = DeviceEvidence(usn=usn, status="alive", server=server, location=location, ip=from_ip, other=reply_info, presence=self)
-                            device_desc = self._query_manager.query_device_description(location)
-                            if device_desc is not None:
 
-                                device_detail = UpnpDeviceDetail(device_desc, device_evidence)
-
-                                for search_window in active_search_windows:
-                                    search_window.add_device(usn, device_detail)
+                            # The description is fetched by a dispatch worker, not on the receive thread
+                            wkpacket = (self._describe_device_for_search_windows, (usn, location, device_evidence, active_search_windows))
+                            dispatch_pool = self._dispatch_pool
+                            if dispatch_pool is not None and self._running:
+                                dispatch_pool.push_work(wkpacket)
                             else:
-                                logger.error(f"Unable to get device description for {location}.")
+                                self._describe_device_for_search_windows(usn, location, device_evidence, active_search_windows)
 
             else:
                 logger.debug(f"REPLY: from={from_ip} USN=<not found>")
@@ -881,6 +968,29 @@ class UpnpPresence:
 
         return
 
+
+    def _describe_device_for_search_windows(self, usn: str, location: str, device_evidence: DeviceEvidence,
+                                            search_windows: List[UpnpSearchWindow]):
+        """
+            Queries the description of a device that replied to an M-SEARCH and adds the device detail to the
+            search windows that were active when the reply was received.
+
+            :param usn: The USN of the device.
+            :param location: The LOCATION of the device description.
+            :param device_evidence: The evidence of the device from the M-SEARCH reply.
+            :param search_windows: The search windows to add the device to.
+        """
+        device_desc = self._query_manager.query_device_description(location)
+        if device_desc is not None:
+
+            device_detail = UpnpDeviceDetail(device_desc, device_evidence)
+
+            for search_window in search_windows:
+                search_window.add_device(usn, device_detail)
+        else:
+            logger.error(f"Unable to get device description for {location}.")
+
+        return
 
     def register_embedded_device_notification_handler(self, usn: str, notify_callback: Callable):
         """
@@ -904,7 +1014,8 @@ class UpnpPresence:
         """
             Register a callback function to be called when a root device is found.
             
-            :param usn: The USN of the device to register the callback for.
+            :param usn: The USN of the device to register the callback for, or :data:`ROOT_DEVICE_NOTIFICATION_ANY`
+                        to register the callback for the notifications of every root device.
             :param notify_callback: The callback function to call when the device is found.
         """
         self._lock.acquire()
@@ -974,12 +1085,13 @@ class UpnpPresence:
         return
 
 
-    def service_subscribe(self, host_ip: str, subscribe_url: str, subscribe_timeout_secs: Optional[int], service_event_callback: Callable,
+    def service_subscribe(self, device_ip: str, subscribe_url: str, subscribe_timeout_secs: Optional[int], service_event_callback: Callable,
                         custom_headers: Optional[Dict[str, str]] = None, sid: Optional[str] = None, renew: bool = False) -> Union[Tuple[None, None], Tuple[str, datetime]]:
         """
             Subscribe to a remote service.
 
-            :param host_ip: The ip address of the interface on the host computer that will be used to communicate with the service.
+            :param device_ip: The ip address of the device that hosts the service.  The callback url is formed for the
+                              local interface that is used to communicate with the device.
             :param subscribe_url: The url of the service to use for creating the subscription.
             :param subscribe_timeout_secs: Optional timeout in seconds for the subscription.
             :param service_event_callback: The callback that is called when events occur for the subscription.
@@ -998,15 +1110,16 @@ class UpnpPresence:
             errmsg = "A 'sid' must be provided when renewing a subscription."
             raise ValueError(errmsg)
 
-        ifname = get_interface_for_ip(host_ip)
+        parsed_url = urlparse(subscribe_url)
+
+        ifname = self._find_callback_interface(device_ip, parsed_url)
 
         callback_url = self.form_callback_url_for_interface(ifname)
         if callback_url is None:
             errmsg = f"No callback url found for ifname={ifname}"
             raise RuntimeError(errmsg) from None
 
-        parsed_url = urlparse(subscribe_url)
-        host_header = parsed_url.netloc or parsed_url.hostname or host_ip
+        host_header = parsed_url.netloc or parsed_url.hostname or device_ip
 
         headers = { "HOST": host_header, "User-Agent": UPNP_HEADERS.USER_AGENT}
         if renew:
@@ -1090,18 +1203,18 @@ class UpnpPresence:
         return sub_sid, sub_expires
     
 
-    def service_unsubscribe(self, host_ip: str, subscribe_url: str, subscription_id: str, custom_headers: Optional[Dict[str, str]] = None):
+    def service_unsubscribe(self, device_ip: str, subscribe_url: str, subscription_id: str, custom_headers: Optional[Dict[str, str]] = None):
         """
             Unsubscribe to a service.
 
-            :param host_ip: The ip address of the interface on the host computer that will be used to communicate with the service.
+            :param device_ip: The ip address of the device that hosts the service.
             :param subscribe_url: The url of the service to use for creating the subscription.
             :param subscription_id: The id of the subscription to unsubscribe from.
             :param custom_headers: A optional set of custom headers to use when creating the subscription
         """
 
         parsed_url = urlparse(subscribe_url)
-        host_header = parsed_url.netloc or parsed_url.hostname or host_ip
+        host_header = parsed_url.netloc or parsed_url.hostname or device_ip
 
         headers = { "HOST": host_header, "User-Agent":  UPNP_HEADERS.USER_AGENT, "SID": subscription_id}
 
@@ -1127,6 +1240,27 @@ class UpnpPresence:
 
         return
 
+
+    def _find_callback_interface(self, device_ip: str, parsed_url) -> Optional[str]:
+        """
+            Finds the local interface that is used to communicate with a device, the interface whose
+            callback url the device is given.  An address of a local interface is used directly, for
+            other addresses the routing table is consulted (a UDP connect, no packets are sent).
+
+            :param device_ip: The IP address of the device.
+            :param parsed_url: The parsed subscription url of the service of the device.
+
+            :returns: The name of the local interface, or ``None`` if no interface is found.
+        """
+        ifname = get_interface_for_ip(device_ip)
+
+        if ifname is None and device_ip is not None:
+            ref_port = parsed_url.port
+            if ref_port is None:
+                ref_port = 443 if parsed_url.scheme == "https" else 80
+            ifname, _ = get_correspondance_interface(device_ip, ref_port)
+
+        return ifname
 
     def discard_subscription_callback(self, subscription_id: str):
         """
@@ -1177,7 +1311,7 @@ class UpnpPresence:
         # Perform thread startup operations outside the lock to avoid holding it too long
         sgate = threading.Event()
 
-        dispatch_pool = LooperPool(Looper, "am-upnp-dispatch", min_loopers=5, max_loopers=10, highwater=5, daemon=True)
+        dispatch_pool = LooperPool(UpnpDispatchLooper, "am-upnp-dispatch", min_loopers=5, max_loopers=10, highwater=5, daemon=True)
         dispatch_pool.start_pool()
 
         self._dispatch_pool = dispatch_pool
@@ -1219,24 +1353,26 @@ class UpnpPresence:
         self._lock.acquire()
         try:
             for sock in self._presence_sockets.values():
-                sock.close()
+                self._shutdown_and_close_socket(sock)
 
             for sock in self._callback_sockets.values():
-                sock.close()
+                self._shutdown_and_close_socket(sock)
 
             if self._msearch_sock is not None:
-                self._msearch_sock.close()
+                self._shutdown_and_close_socket(self._msearch_sock)
         finally:
             self._lock.release()
 
+        # The listening sockets have a timeout, so the threads notice that the presence is no longer
+        # running within the poll timeout, the joins are bounded so 'stop' always returns
         for th in self._presence_threads.values():
-            th.join()
+            th.join(UPNP_THREAD_JOIN_TIMEOUT)
 
         for th in self._callback_threads.values():
-            th.join()
+            th.join(UPNP_THREAD_JOIN_TIMEOUT)
 
         if self._msearch_thread is not None:
-            self._msearch_thread.join()
+            self._msearch_thread.join(UPNP_THREAD_JOIN_TIMEOUT)
 
         if self._dispatch_pool is not None:
             self._dispatch_pool.shutdown()
@@ -1265,6 +1401,41 @@ class UpnpPresence:
         return
 
 
+    def _shutdown_and_close_socket(self, sock: socket.socket):
+        """
+            Shuts down and closes a socket of the presence.  A socket that is not connected cannot be
+            shut down, that error is expected and the socket is still closed.
+
+            :param sock: The socket to shut down and close.
+        """
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            # Sockets that are not connected (listening and UDP sockets) cannot be shut down on every platform
+            pass
+
+        sock.close()
+
+        return
+
+    def _create_search_socket(self) -> socket.socket:
+        """
+            Creates the socket used for M-SEARCH operations.  The socket is bound to an ephemeral port, so
+            the local address is known before 'recvfrom' is called (required on Windows), and it has a
+            timeout, so the M-SEARCH thread checks if the presence is still running.
+
+            :returns: The M-SEARCH socket.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.bind(("", 0))
+            sock.settimeout(UPNP_SOCKET_POLL_TIMEOUT)
+        except OSError:
+            sock.close()
+            raise
+
+        return sock
+
     def _get_callback_socket(self, ifname: str) -> socket.socket:
         """
             Return or create a callback service socket.
@@ -1292,6 +1463,9 @@ class UpnpPresence:
 
                         # Listen with a larger backlog to handle bursts
                         temp_sock.listen(5)
+
+                        # The accept loop wakes up to check if the presence is still running
+                        temp_sock.settimeout(UPNP_SOCKET_POLL_TIMEOUT)
 
                         callback_addr = (ifaddr, port)
 
@@ -1331,6 +1505,7 @@ class UpnpPresence:
                     self._multicast_port,
                     family=socket.AF_INET,
                     ttl=self._ttl,
+                    timeout=UPNP_SOCKET_POLL_TIMEOUT,
                 )
                 self._presence_sockets[ifname] = sock
             else:
@@ -1351,7 +1526,7 @@ class UpnpPresence:
         self._lock.acquire()
         try:
             if self._msearch_sock is None:
-                self._msearch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                self._msearch_sock = self._create_search_socket()
 
             sock = self._msearch_sock
         finally:
@@ -1361,87 +1536,39 @@ class UpnpPresence:
 
 
     def _process_callback(self, ifname: str, svc_addr: Tuple[str, int], accepted_sock: socket.socket):
-        
-        cbbuffer = BytesIO()
+        """
+            Processes a subscription event (GENA NOTIFY) request that a device sent to a callback socket.
+            The header is read and checked before the body is read: a request without a known 'SID' is
+            answered with 412, a request without 'NT'/'NTS' or with an invalid 'Content-Length' with 400,
+            invalid 'NT'/'NTS' with 412 and a body larger than the limit with 413.  The connection has a
+            total deadline.
 
-        req_headers = None
+            :param ifname: The interface the request was received on.
+            :param svc_addr: The address of the sender.
+            :param accepted_sock: The accepted connection.
+        """
 
-        headers_length = None
-        content_length = None
+        deadline = time.monotonic() + UPNP_CALLBACK_DEADLINE
 
-        message_length = None
-        read_so_far = 0
-        remaining_length = 1024
-        max_header_size = 8192
-        
         try:
-            # Read To Header
-            while self._running and remaining_length > 0:
-                # Process the requests
-                nxtbuff = accepted_sock.recv(remaining_length)
-                read_so_far += len(nxtbuff)
-
-                # If we didn't get anything from recv, it means we hit the end of
-                # the pipe.  We can exit the read loop.
-                if len(nxtbuff) == 0:
-                    break
-
-                cbbuffer.write(nxtbuff)
-
-                if req_headers is None:
-                    if read_so_far > max_header_size:
-                        logger.error("Callback message header exceeded max size. svc_addr=%s", svc_addr)
-                        return
-
-                    current_content = cbbuffer.getvalue()
-                    header_end = current_content.find(HTTP1_1_END_OF_HEADER)
-                    if header_end > -1:
-                        header_content = current_content[:header_end]
-                        headers_length = len(header_content) + len(HTTP1_1_END_OF_HEADER)
-                        req_line, req_headers = parse_http_headers(header_content)
-                        if "CONTENT-LENGTH" in req_headers:
-                            try:
-                                content_length = int(req_headers["CONTENT-LENGTH"])
-                                message_length = headers_length + content_length
-                            except (ValueError, TypeError) as ex:
-                                # Handle malformed Content-Length header gracefully
-                                logger.warning("Invalid Content-Length header value '%s': %s. Skipping content length parsing.", 
-                                             req_headers["CONTENT-LENGTH"], str(ex))
-                                content_length = None
-                                message_length = None
-                        else:
-                            # No content length implies header-only request; stop after headers.
-                            content_length = 0
-                            message_length = headers_length
-                
-                if message_length is not None:
-                    remaining_length = message_length - read_so_far
-                else:
-                    # If we don't know the message length, continue reading in chunks
-                    remaining_length = 1024
-
-            request = cbbuffer.getvalue()
-
-            cbbuffer.truncate(0)
-            cbbuffer.seek(0)
-
-            if headers_length is None:
-                logger.error("Callback message missing header terminator. svc_addr=%s", svc_addr)
+            header_content, initial_body = self._read_callback_header(svc_addr, accepted_sock, deadline)
+            if header_content is None:
                 return
 
-            req_body = request[headers_length:]
+            try:
+                req_line, req_headers = parse_http_headers(header_content)
+            except ValueError:
+                logger.debug("Callback request without a request line. svc_addr=%s", svc_addr)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_BAD_REQUEST)
+                return
 
-            #TODO: Add package capture support for debugging callback requests
+            if not req_line.upper().startswith("NOTIFY "):
+                logger.debug("Callback request is not a NOTIFY request. svc_addr=%s request=%r", svc_addr, req_line)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_BAD_REQUEST)
+                return
 
-            if "SID" in req_headers:
-                sid = req_headers["SID"]
-
-                self.dispatch_subscription_event_callback(ifname, sid, svc_addr, req_headers, req_body)
-
-                # Send success response only after successful processing
-                accepted_sock.sendall(UPNP_SUBSCRIPTION_NOTIFY_RESPONSE_OK)
-
-            else:
+            sid = req_headers.get("SID", None)
+            if sid is None:
                 dbgmsg_lines = [
                     "Received subscription notification without an SID. svc_addr={}".format(svc_addr),
                     "REQUEST HEADERS:"
@@ -1450,23 +1577,62 @@ class UpnpPresence:
                 for hdr_key, hdr_val in req_headers.items():
                     dbgmsg_lines.append("    {}:{}".format(hdr_key, hdr_val))
 
-                dbgmsg_lines.append("REQUEST BODY:")
-                dbgmsg_lines.append(req_body)
-
                 dbgmsg = os.linesep.join(dbgmsg_lines)
-
                 logger.debug(dbgmsg)
 
-                # Send 412 Precondition Failed response
-                response_lines = [
-                    b"HTTP/1.1 412 Precondition Failed",
-                    b"Content-Length: 0",
-                    b"",
-                    b""
-                ]
-                response_msg = b"\r\n".join(response_lines)
-                accepted_sock.sendall(response_msg)
-            
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_PRECONDITION_FAILED)
+                return
+
+            known_sid = False
+            self._lock.acquire()
+            try:
+                known_sid = sid in self._subscription_to_callback
+            finally:
+                self._lock.release()
+
+            if not known_sid:
+                logger.debug("Received subscription notification for an unknown SID. svc_addr=%s sid=%s", svc_addr, sid)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_PRECONDITION_FAILED)
+                return
+
+            nt = req_headers.get("NT", None)
+            nts = req_headers.get("NTS", None)
+            if nt is None or nts is None:
+                logger.debug("Subscription notification without NT or NTS. svc_addr=%s sid=%s", svc_addr, sid)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_BAD_REQUEST)
+                return
+
+            if nt != "upnp:event" or nts != "upnp:propchange":
+                logger.debug("Subscription notification with NT=%r NTS=%r. svc_addr=%s sid=%s", nt, nts, svc_addr, sid)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_PRECONDITION_FAILED)
+                return
+
+            content_length = 0
+            if "CONTENT-LENGTH" in req_headers:
+                content_length_str = req_headers["CONTENT-LENGTH"].strip()
+                if not content_length_str.isdigit():
+                    logger.debug("Invalid Content-Length %r. svc_addr=%s sid=%s", content_length_str, svc_addr, sid)
+                    accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_BAD_REQUEST)
+                    return
+                content_length = int(content_length_str)
+
+            if content_length > UPNP_CALLBACK_MAX_BODY_SIZE:
+                logger.warning("Subscription notification body of %d bytes exceeds the limit of %d bytes. svc_addr=%s sid=%s",
+                               content_length, UPNP_CALLBACK_MAX_BODY_SIZE, svc_addr, sid)
+                accepted_sock.sendall(UPNP_CALLBACK_RESPONSE_TOO_LARGE)
+                return
+
+            req_body = self._read_callback_body(svc_addr, accepted_sock, initial_body, content_length, deadline)
+            if req_body is None:
+                return
+
+            #TODO: Add package capture support for debugging callback requests
+
+            self.dispatch_subscription_event_callback(ifname, sid, svc_addr, req_headers, req_body)
+
+            # Send success response only after successful processing
+            accepted_sock.sendall(UPNP_SUBSCRIPTION_NOTIFY_RESPONSE_OK)
+
         except Exception as ex:
             logger.error("Error processing callback from %s: %s", svc_addr, str(ex))
             # Don't send success response on error
@@ -1478,6 +1644,77 @@ class UpnpPresence:
                 pass  # Ignore errors when closing socket
 
         return
+
+    def _read_callback_header(self, svc_addr: Tuple[str, int], accepted_sock: socket.socket,
+                              deadline: float) -> Tuple[Optional[bytes], bytes]:
+        """
+            Reads the header of a callback request, at most :data:`UPNP_CALLBACK_MAX_HEADER_SIZE` bytes.
+
+            :param svc_addr: The address of the sender.
+            :param accepted_sock: The accepted connection.
+            :param deadline: The monotonic time by which the request must have been read.
+
+            :returns: The header content (without the terminator) and the body bytes that were read with
+                      the header, or ``(None, b"")`` when no complete header was received.
+        """
+        received = b""
+
+        while self._running:
+            if time.monotonic() > deadline:
+                logger.error("Callback request header was not received before the deadline. svc_addr=%s", svc_addr)
+                return None, b""
+
+            nxtbuff = accepted_sock.recv(1024)
+            if len(nxtbuff) == 0:
+                break
+
+            received += nxtbuff
+
+            header_end = received.find(HTTP1_1_END_OF_HEADER)
+            if header_end > -1:
+                header_content = received[:header_end]
+                initial_body = received[header_end + len(HTTP1_1_END_OF_HEADER):]
+                return header_content, initial_body
+
+            if len(received) > UPNP_CALLBACK_MAX_HEADER_SIZE:
+                logger.error("Callback message header exceeded max size. svc_addr=%s", svc_addr)
+                return None, b""
+
+        logger.error("Callback message missing header terminator. svc_addr=%s", svc_addr)
+        return None, b""
+
+    def _read_callback_body(self, svc_addr: Tuple[str, int], accepted_sock: socket.socket, initial_body: bytes,
+                            content_length: int, deadline: float) -> Optional[bytes]:
+        """
+            Reads the body of a callback request in bounded chunks.
+
+            :param svc_addr: The address of the sender.
+            :param accepted_sock: The accepted connection.
+            :param initial_body: The body bytes that were read together with the header.
+            :param content_length: The length of the body from the 'Content-Length' header.
+            :param deadline: The monotonic time by which the request must have been read.
+
+            :returns: The body, or ``None`` when the body was not received completely.
+        """
+        body_parts = [initial_body[:content_length]]
+        read_so_far = len(body_parts[0])
+
+        while read_so_far < content_length:
+            if not self._running or time.monotonic() > deadline:
+                logger.error("Callback request body was not received before the deadline. svc_addr=%s", svc_addr)
+                return None
+
+            chunk_size = min(content_length - read_so_far, UPNP_CALLBACK_READ_CHUNK_SIZE)
+            nxtbuff = accepted_sock.recv(chunk_size)
+            if len(nxtbuff) == 0:
+                logger.error("Callback request body ended after %d of %d bytes. svc_addr=%s", read_so_far, content_length, svc_addr)
+                return None
+
+            body_parts.append(nxtbuff)
+            read_so_far += len(nxtbuff)
+
+        req_body = b"".join(body_parts)
+        return req_body
 
 
     def _thread_entry_for_callback(self, sgate: threading.Event, ifname: str):
@@ -1508,8 +1745,8 @@ class UpnpPresence:
                 self._dispatch_pool.push_work(wkpacket)
 
             except socket.timeout:
-                dbgmsg = "Our socket timed out.  Don't do anything except loop around and call accept again."
-                logger.debug(dbgmsg)
+                # A timeout is expected, it lets the loop re-check 'self._running' so the thread can exit
+                pass
 
             except OSError:
                 if not self._running:
@@ -1564,7 +1801,7 @@ class UpnpPresence:
                 except Exception:
                     # Best-effort close of the stale search socket; it is replaced with a new socket below.
                     pass
-            self._msearch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            self._msearch_sock = self._create_search_socket()
         finally:
             self._lock.release()
 
@@ -1577,29 +1814,39 @@ class UpnpPresence:
             try:
                 resp, addr = sock.recvfrom(4096)
 
-                if resp.startswith(b"HTTP/"):
-                    self.process_msearch_reply(addr, resp)
-                
-                else:
-                    logger.debug(resp)
-
             except socket.timeout:
                 # A receive timeout is expected; it lets the loop re-check 'self._running' so the thread can exit.
-                pass
+                continue
 
             except OSError:
                 if not self._running:
                     # If we are not running, then the socket was likely closed by stop()
                     break
 
+                logger.exception("Unexpected OSError in the M-SEARCH thread, the search socket is created again.")
+
                 self._lock.acquire()
                 try:
                     if sock is not None:
                         sock.close()
 
-                    self._msearch_sock = None
+                    if self._msearch_sock is sock:
+                        self._msearch_sock = None
                 finally:
                     self._lock.release()
+
+                # Back off before the socket is created again, so a persistent error does not spin
+                time.sleep(UPNP_SOCKET_ERROR_BACKOFF)
+                continue
+
+            # A reply that cannot be processed is logged, the thread continues with the next reply
+            try:
+                if resp.startswith(b"HTTP/"):
+                    self.process_msearch_reply(addr, resp)
+                else:
+                    logger.debug(resp)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Error while processing an M-SEARCH reply from %s.", addr)
 
         return
 

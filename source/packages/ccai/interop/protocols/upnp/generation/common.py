@@ -1,6 +1,56 @@
 
 from typing import Tuple
 
+import os
+import re
+
+# The characters that are kept when a name reported by a device is used as a file or directory name,
+# every other character is replaced with an underscore
+UNSAFE_PATH_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def make_safe_path_component(name: str) -> str:
+    """
+        Reduces a name that is reported by a device (such as a manufacturer, model name, service agency
+        or service name) to a name that is safe to use as a single file or directory name.  Characters
+        other than letters, digits, '.', '_' and '-' are replaced with '_' and leading dots are replaced,
+        so the name cannot contain a path separator and cannot be '.' or '..'.
+
+        :param name: The name reported by the device.
+
+        :returns: The name reduced to a safe file or directory name.
+    """
+    safe_name = UNSAFE_PATH_CHARACTERS.sub("_", name)
+
+    stripped = safe_name.lstrip(".")
+    safe_name = "_" * (len(safe_name) - len(stripped)) + stripped
+
+    if len(safe_name) == 0:
+        safe_name = "_"
+
+    return safe_name
+
+
+def verify_path_within_directory(root_directory: str, target_path: str) -> str:
+    """
+        Verifies that a path stays inside a root directory once it is resolved.
+
+        :param root_directory: The directory that the path must stay inside of.
+        :param target_path: The path to verify.
+
+        :returns: The resolved target path.
+
+        :raises ValueError: If the resolved target path is outside of the root directory.
+    """
+    root_real = os.path.realpath(root_directory)
+    target_real = os.path.realpath(target_path)
+
+    if os.path.commonpath([root_real, target_real]) != root_real:
+        errmsg = f"The path '{target_path}' is outside of the directory '{root_directory}'."
+        raise ValueError(errmsg)
+
+    return target_real
+
 def normalize_model_name(device_model_name: str) -> str:
     """
         Removes un-interesting or problematic characters from the model name.

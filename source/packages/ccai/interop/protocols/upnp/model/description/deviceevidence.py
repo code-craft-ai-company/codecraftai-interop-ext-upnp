@@ -28,7 +28,7 @@ class DeviceEvidence:
         A :class:`UpnpDeviceEvidence` object is an object used to track evidence of the current state of UPnP devices on a network.
     """
 
-    def __init__(self, *, usn: str, status: str, server: str, location: str, ip: str, other: Dict[str, str], presence: "UpnpPresence"):
+    def __init__(self, *, usn: str, status: str, server: str, location: str, ip: str, other: Dict[str, str], presence: Optional["UpnpPresence"]):
         """
             Initialize evidence describing a detected device.
 
@@ -38,7 +38,8 @@ class DeviceEvidence:
             :param location: URL of the device description document.
             :param ip: IP address where the device was discovered.
             :param other: Dictionary of additional headers.
-            :param presence: UpnpPresence instance that reported the device.
+            :param presence: UpnpPresence instance that reported the device, ``None`` for evidence that
+                             no presence reported (such as the evidence of an embedded device).
         """
         self._usn = usn
         self._status = status
@@ -46,7 +47,9 @@ class DeviceEvidence:
         self._location = location
         self._ip = ip
         self._other = other
-        self._presence_ref = weakref.ref(presence)
+        self._presence_ref = None
+        if presence is not None:
+            self._presence_ref = weakref.ref(presence)
         self._timestamp = datetime.now()
         return
     
@@ -77,9 +80,12 @@ class DeviceEvidence:
     def presence(self) -> Optional["UpnpPresence"]:
         """
             The UpnpPresence object that recognized the device on the network and created this evidence object.
-            Returns None if the presence object has been garbage collected.
+            Returns None if no presence reported the device or if the presence object has been garbage collected.
         """
-        return self._presence_ref()
+        presence = None
+        if self._presence_ref is not None:
+            presence = self._presence_ref()
+        return presence
 
     @property
     def server(self) -> str:
@@ -117,13 +123,11 @@ class DeviceEvidence:
         """
             The device component of the USN identifier. This is the UUID part before the '::' separator.
         """
+        dev_part = self._usn
         if "::" in self._usn:
             parts = self._usn.split("::", 1)  # Split only on first occurrence
-            if len(parts) >= 1:
-                p0strip = parts[0].strip()
-                if len(p0strip) > 0:
-                    dev_part = p0strip
-            else:
+            dev_part = parts[0].strip()
+            if len(dev_part) == 0:
                 # Fallback for malformed USN (empty first part, e.g., starts with "::")
                 # Log warning for debugging purposes
                 import logging
@@ -131,11 +135,9 @@ class DeviceEvidence:
                 logger.warning("Malformed USN encountered (empty device part): '%s'", self._usn)
                 # Return a meaningful fallback instead of the malformed USN
                 dev_part = "unknown-device"
-        else:
-            # For USNs without "::", the entire USN should be the device UUID
-            # This handles root device USNs that don't include "::upnp:rootdevice"
-            dev_part = self._usn
-        
+        # For USNs without "::", the entire USN is the device UUID.  This handles root device USNs
+        # that don't include "::upnp:rootdevice"
+
         # Remove the "uuid:" prefix if present
         if dev_part.startswith("uuid:"):
             return dev_part[5:]  # Remove "uuid:" prefix (5 characters)

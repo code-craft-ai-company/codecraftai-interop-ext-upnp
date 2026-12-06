@@ -70,8 +70,9 @@ class UpnpSearchWindow:
         else:
             self._limit_to = None
 
+        # An empty 'limit_to' waits for the whole window, as no 'limit_to' does
         self._still_waiting_for = None
-        if self._limit_to is not None:
+        if self._limit_to:
             self._still_waiting_for = [hint for hint in self._limit_to]
 
         self._window_state = UpnpSearchWindowState.INACTIVE

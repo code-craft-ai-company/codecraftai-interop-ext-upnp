@@ -17,6 +17,8 @@ from enum import Enum
 
 from xml.etree.ElementTree import fromstring as from_xml_string
 from xml.etree.ElementTree import Element
+from xml.sax.saxutils import escape as xml_escape
+from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from ccai.errors.exceptions import ProtocolError
 
@@ -29,6 +31,32 @@ DIDL_NAMESPACES = {
     "r": "urn:schemas-rinconnetworks-com:metadata-1-0/",
     "upnp": "urn:schemas-upnp-org:metadata-1-0/upnp/",
 }
+
+def _format_attributes(attrs: dict) -> str:
+    """
+        Formats a dictionary of attributes as the escaped and quoted attributes of an XML element.
+
+        :param attrs: The attribute names and values.
+
+        :returns: The attributes string, each attribute preceded by a space.
+    """
+    attrs_str = ""
+    for ak, av in attrs.items():
+        attrs_str = "{} {}={}".format(attrs_str, ak, xml_quoteattr(str(av)))
+    return attrs_str
+
+
+def _format_bool(value: bool) -> str:
+    """
+        Formats a boolean as a DIDL-Lite boolean value ('1' or '0').
+
+        :param value: The boolean value.
+
+        :returns: '1' for ``True`` and '0' for ``False``.
+    """
+    rtnval = "1" if value else "0"
+    return rtnval
+
 
 def _parse_restricted_value(restricted_value: str) -> bool:
     """
@@ -68,16 +96,11 @@ class DidlDesc:
             Return XML lines representing this description element.
         """
 
-        attrs_str = ""
-
-        attr_items = self._attrs.items()
-        if len(attr_items) > 0:
-            for ak, av in self._attrs.items():
-                attrs_str = "{} {}='{}' ".format(attrs_str, ak, av)
+        attrs_str = _format_attributes(self._attrs)
 
         xlines = [
             "{}<desc{}>".format(indent, attrs_str),
-            "{}    {}".format(indent, self._desc),
+            "{}    {}".format(indent, xml_escape(str(self._desc))),
             "{}</desc>".format(indent),
         ]
 
@@ -88,14 +111,9 @@ class DidlDesc:
             Return the XML string for this description element.
         """
 
-        attrs_str = ""
+        attrs_str = _format_attributes(self._attrs)
 
-        attr_items = self._attrs.items()
-        if len(attr_items) > 0:
-            for ak, av in self._attrs.items():
-                attrs_str = "{} {}='{}' ".format(attrs_str, ak, av)
-
-        xstr = "<desc{}>{}</desc>".format(attrs_str, self._desc)
+        xstr = "<desc{}>{}</desc>".format(attrs_str, xml_escape(str(self._desc)))
 
         return xstr
 
@@ -153,11 +171,11 @@ class DidlResource(NamedTuple):
 
         sizeattr = ""
         if self.size is not None:
-            sizeattr = " size='{}'".format(self.size)
+            sizeattr = " size={}".format(xml_quoteattr(str(self.size)))
 
         xlines = [
-            "{}<res protocolInfo='{}'{}>".format(indent, self.protocol_info, sizeattr),
-            "{}    {}".format(indent, self.uri),
+            "{}<res protocolInfo={}{}>".format(indent, xml_quoteattr(self.protocol_info), sizeattr),
+            "{}    {}".format(indent, xml_escape(self.uri)),
             "{}</res>".format(indent),
         ]
 
@@ -170,10 +188,10 @@ class DidlResource(NamedTuple):
 
         sizeattr = ""
         if self.size is not None:
-            sizeattr = " size='{}'".format(self.size)
+            sizeattr = " size={}".format(xml_quoteattr(str(self.size)))
 
-        xstr = "<res protocolInfo='{}'{}>{}</res>".format(
-            self.protocol_info, sizeattr, self.uri
+        xstr = "<res protocolInfo={}{}>{}</res>".format(
+            xml_quoteattr(self.protocol_info), sizeattr, xml_escape(self.uri)
         )
 
         return xstr
@@ -274,8 +292,9 @@ class DidlObject:
             Return the opening XML element string for this object.
         """
 
-        estr = "<{} id='{}' parentID='{}' restricted='{}' >".format(
-            self.element_tag, self._oid, self._parent_id, self._restricted
+        estr = "<{} id={} parentID={} restricted={}>".format(
+            self.element_tag, xml_quoteattr(str(self._oid)), xml_quoteattr(str(self._parent_id)),
+            xml_quoteattr(_format_bool(self._restricted))
         )
         return estr
 
@@ -295,10 +314,10 @@ class DidlObject:
         xlines = [self.create_opening_element()]
 
         if self._title is not None:
-            xlines.append("<dc:title>{}</dc:title>".format(self._title))
+            xlines.append("<dc:title>{}</dc:title>".format(xml_escape(str(self._title))))
 
         if self.upnp_class is not None:
-            xlines.append("<upnp:class>{}</upnp:class>".format(self.upnp_class))
+            xlines.append("<upnp:class>{}</upnp:class>".format(xml_escape(str(self.upnp_class))))
 
         if self._res is not None:
             res_lines = self._res.to_xml_lines()
@@ -316,10 +335,10 @@ class DidlObject:
         xml_parts = [self.create_opening_element()]
 
         if self._title is not None:
-            xml_parts.append("<dc:title>{}</dc:title>".format(self._title))
+            xml_parts.append("<dc:title>{}</dc:title>".format(xml_escape(str(self._title))))
 
         if self.upnp_class is not None:
-            xml_parts.append("<upnp:class>{}</upnp:class>".format(self.upnp_class))
+            xml_parts.append("<upnp:class>{}</upnp:class>".format(xml_escape(str(self.upnp_class))))
 
         if self._res is not None:
             xml_parts.append(self._res.to_xml())
@@ -795,6 +814,93 @@ class DidlItemPhoto(DidlObject):
         return obj
 
 
+class DidlGenericObject(DidlObject):
+    """
+        A DIDL object of a class that has no specific type, or without a class.  It keeps the element
+        tag, the class, the core attributes, the title and the resource of the object.
+    """
+
+    def __init__(
+        self,
+        *,
+        element_tag: str,
+        upnp_class: Optional[str],
+        oid: str,
+        parent_id: str,
+        restricted: bool,
+        title: Optional[str],
+        res: Optional[DidlResource] = None
+    ):
+        """
+            Initialize a generic DIDL object.
+
+            :param element_tag: The element tag of the object, such as 'item' or 'container'.
+            :param upnp_class: The DIDL class of the object, ``None`` when the object has no class.
+            :param oid: Object identifier for the object.
+            :param parent_id: Identifier of the parent object.
+            :param restricted: Indicates if the object is read-only.
+            :param title: Title string for the object.
+            :param res: Resource associated with the object, if any.
+        """
+        super().__init__(
+            oid=oid, parent_id=parent_id, restricted=restricted, title=title, res=res
+        )
+        self.element_tag = element_tag
+        self.upnp_class = upnp_class
+        return
+
+    @classmethod
+    def from_xml(cls, obj_element: Element, namespaces: Optional[dict] = None, upnp_class: Optional[str] = None):
+        """
+            Create a :class:`DidlGenericObject` from an XML element.
+
+            :param obj_element: XML element describing the object.
+            :param namespaces: Optional namespace map for element lookup.
+            :param upnp_class: The DIDL class of the object, ``None`` when the object has no class.
+
+            :returns: Instance of :class:`DidlGenericObject`.
+        """
+        element_tag = obj_element.tag
+        if element_tag.startswith("{"):
+            element_tag = element_tag[element_tag.find("}") + 1:]
+
+        try:
+            oid = obj_element.attrib["id"]
+        except KeyError:
+            raise ProtocolError("DIDL message for '{}' object is missing required attribute 'id'.".format(element_tag))
+
+        try:
+            parent_id = obj_element.attrib["parentID"]
+        except KeyError:
+            raise ProtocolError("DIDL message for '{}' object is missing required attribute 'parentID'.".format(element_tag))
+
+        restricted = False
+        if "restricted" in obj_element.attrib:
+            restricted = _parse_restricted_value(obj_element.attrib["restricted"])
+
+        title = None
+        e_title = obj_element.find("dc:title", namespaces=namespaces)
+        if e_title is not None:
+            title = e_title.text
+
+        res = None
+        e_res = obj_element.find("res", namespaces=namespaces)
+        if e_res is not None:
+            res = DidlResource.from_xml(e_res)
+
+        obj = DidlGenericObject(
+            element_tag=element_tag,
+            upnp_class=upnp_class,
+            oid=oid,
+            parent_id=parent_id,
+            restricted=restricted,
+            title=title,
+            res=res
+        )
+
+        return obj
+
+
 class DidlLitePacket:
     """
         Collection of :class:`DidlObject` items serialized to DIDL-Lite XML.
@@ -824,6 +930,23 @@ class DidlLitePacket:
         """
         return self._objects
 
+    def _format_namespace_attributes(self) -> str:
+        """
+            Formats the namespaces of the packet as 'xmlns' attributes, the default namespace as 'xmlns'
+            and the prefixed namespaces as 'xmlns:<prefix>'.
+
+            :returns: The namespace attributes string.
+        """
+        ns_attrs = {}
+        for prefix, uri in self.xml_namespaces.items():
+            if len(prefix) == 0:
+                ns_attrs["xmlns"] = uri
+            else:
+                ns_attrs["xmlns:{}".format(prefix)] = uri
+
+        attrs_str = _format_attributes(ns_attrs)
+        return attrs_str
+
     def to_xml_lines(self, indent=""):
         """
             Return a list of XML lines representing this DIDL packet.
@@ -833,9 +956,7 @@ class DidlLitePacket:
             :returns: List of XML strings.
         """
 
-        attrs_str = ""
-        for ak, av in self.xml_namespaces.items():
-            attrs_str = "{} {}='{}' ".format(attrs_str, ak, av)
+        attrs_str = self._format_namespace_attributes()
 
         xlines = ["<DIDL-Lite{}>".format(attrs_str)]
 
@@ -854,9 +975,7 @@ class DidlLitePacket:
             :returns: XML string for the packet.
         """
 
-        attrs_str = ""
-        for ak, av in self.xml_namespaces.items():
-            attrs_str = "{} {}='{}' ".format(attrs_str, ak, av)
+        attrs_str = self._format_namespace_attributes()
 
         xparts = ["<DIDL-Lite{}>".format(attrs_str)]
 
@@ -884,8 +1003,10 @@ def parse_didl_lite_packet(content, namespaces=DIDL_NAMESPACES):
 
     for obj_element in root_children:
 
+        didl_class = None
         class_element = obj_element.find("upnp:class", namespaces=namespaces)
-        didl_class = class_element.text
+        if class_element is not None and class_element.text is not None:
+            didl_class = class_element.text.strip()
 
         obj = None
 
@@ -902,8 +1023,9 @@ def parse_didl_lite_packet(content, namespaces=DIDL_NAMESPACES):
         elif didl_class == "object.item.imageItem.photo":
             obj = DidlItemPhoto.from_xml(obj_element, namespaces=namespaces)
         else:
-            errmsg = "Unknown DIDL object class '{}':".format(didl_class)
-            raise ProtocolError(errmsg)
+            # An object without a class or with a class that has no specific type is kept as a
+            # generic DIDL object
+            obj = DidlGenericObject.from_xml(obj_element, namespaces=namespaces, upnp_class=didl_class)
 
         obj_items.append(obj)
 
