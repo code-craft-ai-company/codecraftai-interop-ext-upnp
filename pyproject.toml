@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-interop-ext-upnp"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - Upnp InterOp Extensions"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -16,7 +16,7 @@ requires-python = ">=3.10,<4.0"
 dependencies = [
     "codecraftai-foundations>=1.0.0,<2.0.0",
     "codecraftai-extension>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.0.0,<2.0.0",
+    "codecraftai-interop>=1.0.0,<3.0.0",
     "codecraftai-landscaping>=1.5.0,<2.0.0",
     "codecraftai-networking>=1.0.0,<2.0.0",
     "codecraftai-this-app>=1.0.0,<2.0.0",
